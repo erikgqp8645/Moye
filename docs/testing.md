@@ -1,8 +1,14 @@
-# 墨叶 1.7.1 开发版回归与长书验收
+# 墨叶 1.7.1 回归与长书验收
 
 以下命令从仓库根目录执行。**基础回归、精细排版、旧版差分、文件联调、单次编辑、批量编辑与章篇接排、完整成书分别验收**，不能用其中一份代替其他项。脚本不下载字库、不修改样本；库未找到、ABI 不符、操作不支持或断言失败均非零退出。
 
-本分支为 **1.7.1（构建 23）开发版，未发布**。工作区各 `moye-*` 包应同为 `1.7.1`，Flutter 为 `1.7.1+23`，动态库仍返回 ABI 1。用 `cargo tree --manifest-path engine/Cargo.toml --workspace --locked --depth 0` 核对包版本；构建后在「更多操作 → 设置与帮助 → 关于墨叶」核对 `1.7.1（构建 23）`，同时检查平台版本和试用包文件名前缀 `Moye-1.7.1-23-Trial-`。下文的 1.6.2 发布验收和带提交号的实测记录只对应当时的修订，不作为开发版的性能或实机验收结论。
+本版为 **1.7.1（构建 23）正式版**。工作区各 `moye-*` 包应同为 `1.7.1`，Flutter 为 `1.7.1+23`，动态库仍返回 ABI 1。用 `cargo tree --manifest-path engine/Cargo.toml --workspace --locked --depth 0` 核对包版本；构建后在「更多操作 → 设置与帮助 → 关于墨叶」核对 `1.7.1（构建 23）`，同时检查平台版本和试用包文件名前缀 `Moye-1.7.1-23-Trial-`。下文的 1.6.2 发布验收和带提交号的实测记录只对应当时的修订，不作为本版的性能或实机验收结论。
+
+## 正式版验收
+
+[v1.7.1（构建 23）](https://github.com/xulianghhu/Moye/releases/tag/v1.7.1) 于 2026-12-28（北京时间）发布。合并 [PR #4](https://github.com/xulianghhu/Moye/pull/4) 后，主线修正了 macOS Release 调试权限。[实际构建提交 f304eed7](https://github.com/xulianghhu/Moye/commit/f304eed7a62e406dcb3e496103ba84d40a6cab23) 的[五端构建](https://github.com/xulianghhu/Moye/actions/runs/52129200061)和[完整回归](https://github.com/xulianghhu/Moye/actions/runs/52129201188)均通过，标签与五个原始 ZIP 对应该提交。
+
+已核对各包大小、摘要、CRC、架构、入口、版本和资源。macOS 两种架构均为临时签名，保留沙盒和文件权限，未启用 `com.apple.security.get-task-allow`。Apple Silicon Mac 实测解压冷启动、接收 TXT 文件打开事件及退出；用包内桥和字库核对 TXT 校改、书稿重开、PDF 保版、EPUB 回读、离线 HTML 和线装 PDF 输出。未做 Intel Mac 或其他平台实机验收，未实物印刷。
 
 ## PR 自动回归
 

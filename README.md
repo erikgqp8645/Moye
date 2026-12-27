@@ -1,28 +1,32 @@
 # 墨叶 Moye
 
+[![最新正式版](https://img.shields.io/github/v/release/xulianghhu/Moye)](https://github.com/xulianghhu/Moye/releases/latest)
+[![Build Moye](https://github.com/xulianghhu/Moye/actions/workflows/build-app.yml/badge.svg?branch=main)](https://github.com/xulianghhu/Moye/actions/workflows/build-app.yml?query=branch%3Amain)
+[![Test Moye](https://github.com/xulianghhu/Moye/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/xulianghhu/Moye/actions/workflows/test.yml?query=branch%3Amain)
+
 墨叶在本机将文稿和电子书排成古籍式竖排书页，可直接在书页上校改、批注，再导出成书。
 
-**1.7.0（构建 22）已发布** · **[下载最新正式版](https://github.com/xulianghhu/Moye/releases/latest)** · **[《墨叶使用手册》](docs/user-guide.md)**
+**[下载最新正式版](https://github.com/xulianghhu/Moye/releases/latest)** · **[《墨叶使用手册》](docs/user-guide.md)**
 
 ## 工作台演示
 
-**[1.7.1（构建 23）本地开发版](docs/user-guide.md#开发版操作指南)，未发布。** 以下两段各约 28 秒，使用 Mac 上的 Flutter 测试宿主和同版 Rust 引擎录制。
+**[1.7.1 操作指南](docs/user-guide.md#操作指南)** · 以下两段各约 28 秒，使用 Mac 上的 Flutter 测试宿主和同版 Rust 引擎录制。
 
 **桌面版** · 给《江南小記》换上玉版宣，套用「素笺写本」，切到线装对开，再对照原文把「小橋」改为「石橋」。
 
-![墨叶 1.7.1 开发版桌面演示：试排纸样与版式、切换装帧、对照改字并回到书页](docs/images/moye-mac-1.7.1.gif)
+![墨叶 1.7.1 桌面演示：试排纸样与版式、切换装帧、对照改字并回到书页](docs/images/moye-mac-1.7.1.gif)
 
 **手机版**（触控模拟，非手机实录）· 在《溪上小記》选字写旁批、双行夹批和段批，切换显隐，再从批注清单跳回原字。
 
 <p align="center">
-  <img src="docs/images/moye-mobile-1.7.1.gif" alt="墨叶 1.7.1 开发版手机触控演示：选字写朱墨批语、隐藏与显示评点、从清单回到原字" width="350">
+  <img src="docs/images/moye-mobile-1.7.1.gif" alt="墨叶 1.7.1 手机触控演示：选字写朱墨批语、隐藏与显示评点、从清单回到原字" width="350">
 </p>
 
-**1.7.0 正式版演示** · [桌面版](docs/images/moye-mac-1.7.0.gif) · [手机版](docs/images/moye-mobile-1.7.0.gif)。下方安装和快速使用均按正式版说明。
+**1.7.0 正式版演示** · [桌面版](docs/images/moye-mac-1.7.0.gif) · [手机版](docs/images/moye-mobile-1.7.0.gif)。
 
 ## 下载与安装
 
-在发布页的 **Assets** 中选择对应平台的程序 ZIP，按发布说明核对同名文件的 SHA-256，再完整解压一次。`Source code` 是源码，不是安装包。升级前请备份原稿、退出旧版，将新版解压到新目录。
+在[最新正式版发布页](https://github.com/xulianghhu/Moye/releases/latest)的 **Assets** 中选择对应平台的程序 ZIP，按发布说明核对同名文件的 SHA-256，再完整解压一次。`Source code` 是源码，不是安装包。升级前请备份原稿、退出旧版，将新版解压到新目录。
 
 | 平台 | 安装方式与限制 |
 | --- | --- |
@@ -36,18 +40,18 @@
 
 ## 快速使用
 
-1. **打开文稿**。初次使用，点「更多操作 → 用示例新建」试排《江南小記》。也可用「添加文档」打开 TXT、DOCX、文字 EPUB、可提取文字的 PDF 或无保护的 MOBI7 / KF8 文字书。扫描件请在支持繁体中文离线识别的 Mac 上用「古籍 OCR」。
-2. **试排版式**。桌面点「详细排版」，手机点底栏「排版」。在当前稿副本上试选书衣、纸样和字体，调整刻本行格，满意后再应用。桌面预览空间足够时自动对开。
-3. **校读正文**。桌面点「校对与批注」，手机点「校对」。沿竖栏选字，可改字、标专名、写眉批、插图，或在「行款」中按段指定经、注、疏。用「对照」核对原文或比较两个版本；查看 OCR 书影需在 Mac 上授权访问原件。
+1. **打开文稿**。初次使用，点「更多操作 → 文稿管理 → 用示例新建」试排《江南小記》。也可用「添加文档」打开 TXT、DOCX、文字 EPUB、可提取文字的 PDF 或无保护的 MOBI7 / KF8 文字书。扫描件请在支持繁体中文离线识别的 Mac 上用「古籍 OCR」。
+2. **试排版式**。桌面点「详细排版」，手机点底栏「排版」。在当前稿副本上试选书衣、纸样和字体，调整刻本行格，满意后再应用。「预览设置」默认自动对开，也可选单页、双页及蝴蝶装或线装。
+3. **校读正文**。桌面点「校对与批注」，手机点「校对」。沿竖栏选字，可改字、标专名、写眉批、插图，或在「行款」中按段指定经、注、疏。在「对照 → 原文」开启「校改」可连续改字，也可切到「版本」逐处对勘；查看 OCR 书影需在 Mac 上授权访问原件。
 
-手机上从「书稿与输出」保存或导出。**生成成品不会保存可编辑书稿。**
+手机上从「书稿与输出」保存或导出。[自动保存](docs/user-guide.md#自动保存与恢复)默认开启，意外退出后可从「更多操作 → 文稿管理 → 恢复草稿」找回本机副本。**自动保存和生成成品都不能代替「保存书稿」。**
 
 - **继续校改 →「保存书稿」**：将单本可重排稿的文字、批注、图版和版式另存为 `.moye`，下次用「添加文档」重开。书稿未加密，可能含隐藏的批语；不保存撤销记录，退出后也不会自动恢复队列。
-- **阅读或打印 →「生成」**：整书可选 PDF、定版 EPUB 或单文件离线 HTML。若只想分享几页，右键书页或点「更多操作」，可保存当前页 PNG，或选最多 5 个正文页合成一张长图。
+- **阅读或打印 →「生成」**：整书可选 PDF、定版 EPUB 或单文件离线 HTML。若只想分享几页，右键书页或点「更多操作 → 导出与打印」，可保存当前页 PNG，或选最多 5 个正文页合成一张长图。
 
 ## 开发与测试
 
-`engine/` 中的 Rust 引擎负责导入、竖排分页和导出，`app/` 中的 Flutter 工作台通过 FFI 复用排版结果。复现正式版请使用 `v1.7.0` 标签。
+`engine/` 中的 Rust 引擎负责导入、竖排分页和导出，`app/` 中的 Flutter 工作台通过 FFI 复用排版结果。复现正式版请使用 [v1.7.1 标签](https://github.com/xulianghhu/Moye/tree/v1.7.1)。
 
 以下以 macOS 为例，需完整 Xcode、Rust stable（最低 1.85）、Flutter 3.50 及以上（Dart 3.14）和 Python 3.11 及以上。每段命令都从仓库根目录执行，测试和打包前先准备资源与依赖。
 
