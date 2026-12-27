@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import stat
@@ -69,6 +70,26 @@ def verify_assets(names, read):
         if source.name not in assets or read(assets[source.name]) != source.read_bytes():
             raise SystemExit(f"Missing or different asset: {source.name}")
     print(f"Verified {len(fonts)} fonts, {len(samples)} texture thumbnails and {len(expected) - len(fonts)} other assets")
+
+
+def verify_macos_entitlements(root):
+    required = plistlib.loads(Path("app/macos/Runner/Release.entitlements").read_bytes())
+    debug = "com.apple.security.get-task-allow"
+    errors = []
+    for arch in ("arm64", "x86_64"):
+        data = subprocess.check_output(
+            ["codesign", "--display", "--arch", arch, "--entitlements", "-", "--xml", root]
+        )
+        signed = plistlib.loads(data)
+        if not isinstance(signed, dict):
+            raise SystemExit(f"{arch}: invalid signed entitlements")
+        if signed.get(debug, False) is not False:
+            errors.append(f"{arch}: release build must not enable {debug}")
+        for key, value in required.items():
+            if signed.get(key) != value:
+                errors.append(f"{arch}: missing or changed release entitlement {key}")
+    if errors:
+        raise SystemExit("\n".join(errors))
 
 
 def verify_zip(path, platform, root):
@@ -156,6 +177,7 @@ def main(platform):
                     subprocess.run(["xcrun", "lipo", root / "Contents" / binary,
                                     "-verify_arch", "arm64", "x86_64"], check=True)
                 subprocess.run(["codesign", "--verify", "--deep", "--strict", root], check=True)
+                verify_macos_entitlements(root)
             else:
                 subprocess.run(["xcrun", "lipo", root / "Runner", "-verify_arch", "arm64"], check=True)
                 symbols = subprocess.check_output(["xcrun", "nm", "-gU", root / "Runner"], text=True)

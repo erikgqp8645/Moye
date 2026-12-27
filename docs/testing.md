@@ -8,7 +8,9 @@
 
 1.7.1 联调须使用同版桥。用临时偏好目录分别核对[自动恢复](../app/test/recovery_test.dart)、[阅读与夹签](../app/test/reading_test.dart)和[对勘续校](../app/test/collation_draft_test.dart)：异常关闭后能恢复，明确放弃不残留本次草稿，夹签不串稿，甲乙互换不能套用记录。以真实工作台验证[查找](../app/test/text_search_test.dart)和[批注](../app/test/annotation_list_test.dart)，变长替换、撤销、换装及调整窗口后均按原字核对，不只检查页码。窄窗测试不等于手机实机验收。
 
-[Test Moye](../.github/workflows/test.yml) 仅响应目标为 `main` 的 `pull_request`：新建（`opened`）、更新提交（`synchronize`）和重新打开（`reopened`）。检出 PR 头提交而非模拟合并结果；同一 PR 的新检查只取消旧的测试运行，不影响 [Build Moye](../.github/workflows/build-app.yml) 的五端构建和单层 ZIP。检查失败会在 PR 上显示；是否要求通过后才能合并由仓库规则决定。
+[Test Moye](../.github/workflows/test.yml) 在目标为 `main` 的 PR 新建（`opened`）、更新提交（`synchronize`）和重新打开（`reopened`）时自动运行，检出 PR 头提交而非模拟合并结果。检查失败会在 PR 上显示；是否要求通过后才能合并由仓库规则决定。
+
+也可在 Actions 中手动运行 Test Moye（`workflow_dispatch`），检出触发时所选分支或标签的提交，执行同一套只读回归。手动运行按引用分组，PR 按编号分组；新运行只取消同组旧任务。发布前须确认它与 [Build Moye](../.github/workflows/build-app.yml) 的五端构建均成功，且两者的提交 SHA 一致。
 
 在一台 `macos-15` 上按[运行测试](../README.md#运行测试)的顺序检查 Rust 格式和工作区用例，用当前提交新编译的 release 桥运行 Python 3.13 基础回归和 Flutter 3.50.4 测试。Flutter 先用仓库资源运行 `dart tool/prepare.dart`、按锁文件取依赖，再检查 Dart 格式和静态分析。文件验收、长书基准和实机测试不在此列。
 

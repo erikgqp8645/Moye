@@ -71,7 +71,7 @@ python3 -m unittest discover -s tests -v
 
 ## 打包与发布
 
-在干净的检出中构建 macOS 通用包。归档脚本核对双架构、签名和资源，将 ZIP 与校验文件写入根目录 `dist/`，不覆盖旧包。
+在干净的检出中构建 macOS 通用包。仅 Runner 的 Release 配置关闭 Xcode 基础权限注入。归档脚本逐架构检查签名、沙盒和文件权限；任一架构启用调试权限 `com.apple.security.get-task-allow` 时，仍会拒绝打包。资源核验通过后将 ZIP 与校验文件写入根目录 `dist/`，不覆盖旧包。
 
 ```sh
 (cd app && flutter build macos --release --no-pub) &&
