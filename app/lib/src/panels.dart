@@ -260,22 +260,21 @@ class FacePicker extends StatelessWidget {
 }
 
 class PaperPicker extends StatelessWidget {
-  const PaperPicker({super.key, required this.reader, required this.touch});
+  const PaperPicker({super.key, required this.reader});
 
   final Reader reader;
-  final bool touch;
 
   @override
   Widget build(BuildContext context) {
     final selected = reader.publication.style.paper;
     final enabled = !reader.busy && reader.page != null;
     return PaletteGrid(
-      touch: touch,
+      touch: true,
       children: [
         for (final paper in BodyPaper.values)
           PaletteSwatch.paper(
             paper: paper,
-            showLabel: touch,
+            showLabel: true,
             selected: selected == paper,
             onTap: enabled ? () => reader.setPaper(paper) : null,
           ),
@@ -324,7 +323,11 @@ class LayoutSummary extends StatelessWidget {
     final summary = [
       '${style.coverLabel}｜${style.paper.label}',
       options.punctuation.label,
-      options.halfRail ? '半边版心' : '完整版心',
+      options.design.get(DesignKey.noRail)
+          ? '无版心'
+          : options.halfRail
+          ? '半边版心'
+          : '完整版心',
       options.traditional ? '简转繁' : '保留原字',
       options.omitCopyright ? '移除版权页' : '保留版权页',
     ].join(' · ');
@@ -617,7 +620,15 @@ class LayoutPanel extends StatelessWidget {
                         style: detail,
                       ),
                       Text(
-                        '${o.edges.label} · ${o.blackMouth ? '黑口' : '白口'}',
+                        o.frameless
+                            ? '无框无界'
+                            : !o.hasRules
+                            ? '${o.edges.label} · 无界'
+                            : !o.hasFrame
+                            ? '无框 · ${o.design.get(DesignKey.ruleInk) == RuleInk.red ? '朱丝' : '有界'}'
+                            : o.design.get(DesignKey.noRail)
+                            ? '${o.edges.label} · 无版心'
+                            : '${o.edges.label} · ${o.blackMouth ? '黑口' : '白口'}',
                         style: detail,
                       ),
                     ],
@@ -677,13 +688,13 @@ class LayoutPanel extends StatelessWidget {
       selected: o.punctuation,
       onChanged: enabled ? (v) => onChange(o.copyWith(punctuation: v)) : null,
     );
-    final rail = ChoiceRow<bool>(
+    final rail = ChoiceRow<int>(
       label: '版心',
-      choices: const {false: '完整版心', true: '半边版心'},
-      shortChoices: const {false: '完整', true: '半边'},
+      choices: const {0: '完整版心', 1: '半边版心', 2: '无版心'},
+      shortChoices: const {0: '完整', 1: '半边', 2: '无'},
       minHeight: low ? 26 : 30,
-      selected: o.halfRail,
-      onChanged: enabled ? (v) => onChange(o.copyWith(halfRail: v)) : null,
+      selected: o.railMode,
+      onChanged: enabled ? (v) => onChange(o.withRail(v)) : null,
     );
     return SingleChildScrollView(
       primary: false,
@@ -1107,7 +1118,7 @@ class _EditorDialogState extends State<EditorDialog> {
               decoration: const InputDecoration(
                 labelText: '正文',
                 alignLabelWithHint: true,
-                helperText: '每行一段，以 # 加空格标记标题，最多六级。\n排印预览后可用「更多操作 → 保存书稿」留存。',
+                helperText: '每行一段，以 # 加空格标记标题，最多六级。\n排印预览后点「保存书稿」留存。',
                 helperMaxLines: 4,
               ),
               validator: (value) =>

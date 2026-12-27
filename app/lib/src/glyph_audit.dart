@@ -90,7 +90,9 @@ class GlyphAudit {
       final text = glyph.text;
       final original = page.originalAt(index);
       final display = page.displayText(text);
-      final face = page.face;
+      final face = glyph.lane == 'main'
+          ? page.face
+          : page.glossFace ?? page.face;
       final family = fonts.faceFor(display, face: face, wood: glyph.wood);
       void record(FindingKind kind, String note, {String? extra}) {
         counts[kind] = (counts[kind] ?? 0) + 1;

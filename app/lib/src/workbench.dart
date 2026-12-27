@@ -41,7 +41,7 @@ class DocumentQueue extends StatefulWidget {
         content: Text(
           unsaved == 0
               ? '原件、已保存的书稿和成品不会删除。'
-              : '有 $unsaved 份书稿尚未保存，继续将丢失修改。生成成品不能代替保存书稿。',
+              : '有 $unsaved 份书稿尚未保存，继续将丢失修改并清除相应的本机草稿。生成成品不能代替保存书稿。',
         ),
         actions: [
           TextButton(
@@ -314,8 +314,6 @@ class _DocumentQueueState extends State<DocumentQueue> {
 
   Widget _queuePanel(BuildContext context, BoxConstraints box) {
     final queue = reader.queue;
-    final compactFolder =
-        !inSheet && MediaQuery.textScalerOf(context).scale(13) > 16;
     void addFolder() {
       if (inSheet) Navigator.pop(context);
       reader.openFolder();
@@ -405,25 +403,12 @@ class _DocumentQueueState extends State<DocumentQueue> {
                 ),
               )
             else if (!mobile)
-              if (compactFolder)
-                Tooltip(
-                  message: '添加文件夹',
-                  child: TextButton(
-                    style: compactButton(),
-                    onPressed: reader.busy ? null : addFolder,
-                    child: const Icon(
-                      Icons.create_new_folder_outlined,
-                      size: 18,
-                    ),
-                  ),
-                )
-              else
-                TextButton.icon(
-                  style: compactButton(touch: inSheet),
-                  onPressed: reader.busy ? null : addFolder,
-                  icon: const Icon(Icons.create_new_folder_outlined, size: 16),
-                  label: const Text('添加文件夹'),
-                ),
+              TextButton.icon(
+                style: compactButton(touch: true),
+                onPressed: reader.busy ? null : addFolder,
+                icon: const Icon(Icons.create_new_folder_outlined, size: 16),
+                label: const Text('添加文件夹'),
+              ),
             if (queue.isNotEmpty) ...[
               const SizedBox(width: 8),
               TextButton(

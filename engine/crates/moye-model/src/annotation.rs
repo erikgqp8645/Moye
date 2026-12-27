@@ -9,6 +9,9 @@ pub enum AnnotationKind {
     Sideline,
     Brow,
     Summary,
+    Side,
+    Inline,
+    Paragraph,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

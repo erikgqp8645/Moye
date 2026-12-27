@@ -159,7 +159,7 @@ class BookFonts {
   String? familyFor(BookPage page, Glyph glyph) => faceFor(
     page.displayText(glyph.text),
     wood: glyph.wood,
-    face: page.face,
+    face: glyph.lane == 'main' ? page.face : page.glossFace ?? page.face,
     supplement: page.supplement,
   );
 
@@ -167,7 +167,7 @@ class BookFonts {
     BookPage page,
   ) {
     final missing = <String>{};
-    final fallback = <String>{};
+    final fallback = <BodyFace, Set<String>>{};
     final extras = <String, Set<String>>{};
     final needed = <String>{};
     final face = page.face;
@@ -178,6 +178,7 @@ class BookFonts {
       final text = page.displayText(glyph.text);
       composite |= page.uncertainForm(glyph.text);
       final family = familyFor(page, glyph);
+      final expected = glyph.lane == 'main' ? face : page.glossFace ?? face;
       if (family == null) {
         missing.add(text);
         continue;
@@ -185,24 +186,27 @@ class BookFonts {
       if (!_loaded.contains(family)) needed.add(family);
       if (glyph.wood) {
         woodFallback |= family != woodFamily;
-      } else if (family != face.family &&
+      } else if (family != expected.family &&
           family != extendedKai &&
           family != BodyFace.kai.family) {
         final extra = BodyFace.values.firstWhere((f) => f.family == family);
         (extras[extra.label] ??= {}).add(text);
-      } else if (face != BodyFace.kai &&
-          family != face.family &&
+      } else if (expected != BodyFace.kai &&
+          family != expected.family &&
           han(text.runes.first)) {
-        fallback.add(text);
+        (fallback[expected] ??= {}).add(text);
       }
     }
     return (
       warnings: [
-        if (!available(face))
-          '未找到${face.label}字库 ${face.family}.ttf，已改用全字齊楷。'
-        else if (fallback.isNotEmpty)
-          '${face.label} 本页缺少 ${fallback.length} 种汉字，已用全字齊楷补排：'
-              '${fallback.take(12).map((c) => '$c（${codePoints(c)}）').join('、')}。',
+        if (!available(face)) '未找到${face.label}字库 ${face.family}.ttf，已改用全字齊楷。',
+        if (page.glossFace case final gloss?
+            when gloss != face && !available(gloss))
+          '未找到夹注字体${gloss.label}，已改用全字齊楷。',
+        for (final entry in fallback.entries)
+          if (available(entry.key))
+            '${entry.key.label} 本页缺少 ${entry.value.length} 种汉字，已用全字齊楷补排：'
+                '${entry.value.take(12).map((c) => '$c（${codePoints(c)}）').join('、')}。',
         for (final entry in extras.entries)
           '已用${entry.key}按原码点补排 ${entry.value.length} 种汉字：${entry.value.take(12).join()}。',
         if (woodFallback) '本页部分刻本句读缺字，预览已改用正文字库。',

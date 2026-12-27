@@ -9,13 +9,17 @@ mod illustrations;
 mod markup;
 mod names;
 mod notes;
+mod numbers;
 mod proof;
 mod rules;
+mod search;
 mod source;
 mod study;
 #[cfg(test)]
 mod tests;
 mod typography;
+mod volumes;
+pub use volumes::Insert;
 
 use flow::{Column, Plan};
 pub use markup::volume_heading;
@@ -23,6 +27,7 @@ use moye_model::{
     BlockKind, Document, FlowSettings, LayoutOptions, LayoutProgress, NoteAnchor, Page,
     SourcePosition, StartRule,
 };
+pub use search::{ProofBatch, ProofKind, TextMatch};
 use std::cell::OnceCell;
 use std::fmt;
 use std::ops::Range;
@@ -41,6 +46,7 @@ pub enum LayoutError {
     InvalidAnnotation,
     AnnotationConflict,
     InvalidCorrection,
+    InvalidQuery,
     InvalidIllustration,
     InvalidImage,
     ImageLimit,
@@ -68,7 +74,7 @@ impl fmt::Display for LayoutError {
             Self::InvalidBlock(i) => write!(f, "段落 {i} 的文字或标题层级无效"),
             Self::InvalidCopyrightRanges => f.write_str("独立版权单元的段落范围无效"),
             Self::NoVisibleContent => f.write_str("跳过独立版权页后没有可排版的文字，请关闭此选项"),
-            Self::InvalidOptions => f.write_str("栏数、字号、栏宽、天头地脚、刻本行格或版框无效"),
+            Self::InvalidOptions => f.write_str("栏数、字号、栏宽、天头地脚、刻本行格、版框或数字合排上限无效"),
             Self::InvalidSource => f.write_str("原文位置必须指向段落内的 UTF-8 字符起点"),
             Self::InvalidIllustration => f.write_str("原叶或图版的锚点、卷叶、图题、栏数或资源无效"),
             Self::InvalidImage => f.write_str("图像损坏或格式不符，请选择 PNG、JPEG 静态图片"),
@@ -77,7 +83,7 @@ impl fmt::Display for LayoutError {
                 f.write_str("请在同一段内选取完整的人名或地名，不含空格、标点或注号")
             }
             Self::InvalidAnnotation => {
-                f.write_str("请选择完整的原文，眉批限 32 字、总评限 64 字，均须为非空单行文字")
+                f.write_str("请选择完整的原文，旁批限 4 字，夹批、眉批和段批限 32 字，总评限 64 字，批语须为非空单行文字")
             }
             Self::AnnotationConflict => {
                 f.write_str("选区跨越已有评点边界，请分别选取或先移除原评点")
@@ -85,6 +91,7 @@ impl fmt::Display for LayoutError {
             Self::InvalidCorrection => f.write_str(
                 "请选取完整的字，替换为不同的单行文字（最多 128 个字素），不能与相邻字合并",
             ),
+            Self::InvalidQuery => f.write_str("请输入非空的单行查找文字，最多 128 个字素"),
             Self::StaleSelection => f.write_str("所选原文已改变，请重新选字"),
             Self::ProtectedMarker => f.write_str("不能改写有链接的注号，请在注号前后分别选字"),
             Self::PartialName => f.write_str("变长改字时请将已标线的专名与其余文字分开校改"),
@@ -117,7 +124,9 @@ fn validate_options(options: LayoutOptions) -> Result<(), LayoutError> {
         || !(50..=100).contains(&options.top_margin)
         || !(50..=100).contains(&options.bottom_margin)
         || !matches!(options.grid_rows, 0 | 10..=46)
+        || !(2..=4).contains(&options.digit_limit)
         || options.single_frame && options.side_double
+        || !options.design.valid()
     {
         return Err(LayoutError::InvalidOptions);
     }
@@ -151,6 +160,7 @@ pub struct LayoutSession {
     contents: bool,
     has_subheadings: bool,
     starts: Vec<SourcePosition>,
+    volumes: volumes::Volumes,
     samples: SamplePages,
     blocks: Vec<Context>,
     rail_sections: OnceCell<Vec<usize>>,
@@ -200,6 +210,16 @@ impl LayoutSession {
             LayoutOptions {
                 smart: false,
                 traditional: false,
+                stop_position: Default::default(),
+                full_stops: false,
+                quote_style: Default::default(),
+                book_marks: Default::default(),
+                red_book_wave: false,
+                digits: Default::default(),
+                era_digits: None,
+                year_digits: None,
+                volume_digits: None,
+                note_digits: Default::default(),
                 punctuation: match options.punctuation {
                     moye_model::Punctuation::Plain => moye_model::Punctuation::Original,
                     other => other,
@@ -208,6 +228,7 @@ impl LayoutSession {
             },
         )?;
         session.contents = true;
+        session.index_volumes();
         Ok(session)
     }
 
@@ -310,6 +331,7 @@ impl LayoutSession {
             contents: false,
             has_subheadings: false,
             starts: vec![SourcePosition::default()],
+            volumes: volumes::Volumes::default(),
             samples: SamplePages::default(),
             rail_sections: OnceCell::new(),
             note_anchors,
@@ -328,6 +350,7 @@ impl LayoutSession {
 
     fn reset_pagination(&mut self) {
         self.starts.truncate(1);
+        self.index_volumes();
         self.illustrations.standalone_pages.clear();
         self.samples = SamplePages::default();
         self.rail_sections.take();
@@ -397,6 +420,11 @@ impl LayoutSession {
             self.options = options;
             self.reindex();
         } else if options != self.options {
+            // Removing the frame changes only the renderer and rail links.
+            self.options.frameless = options.frameless;
+            if options == self.options {
+                return Ok(());
+            }
             self.options = options;
             self.reset_pagination();
             for block in &mut self.blocks {
@@ -408,7 +436,8 @@ impl LayoutSession {
 
     pub fn progress(&self) -> LayoutProgress {
         let ready_pages = self.starts.len() - 1;
-        let done = self.starts[ready_pages].block == self.document.blocks.len();
+        let done = self.starts[ready_pages].block == self.document.blocks.len()
+            && self.insert(ready_pages).is_none();
         LayoutProgress {
             ready_pages,
             total_pages: done.then_some(ready_pages),
@@ -420,6 +449,15 @@ impl LayoutSession {
     pub fn sample_pages(&mut self) -> SamplePages {
         let ready = self.starts.len() - 1;
         if !self.contents && self.samples.checked_pages == ready {
+            if self.options.design.has_inserts() {
+                for _ in ready..8 {
+                    if self.advance(false).is_none() {
+                        break;
+                    }
+                }
+                self.starts.truncate(ready + 1);
+                return self.samples;
+            }
             let mut cursor = self.starts[ready];
             for index in ready..8 {
                 if cursor.block == self.document.blocks.len() {
@@ -440,21 +478,24 @@ impl LayoutSession {
         if self.starts.len() - 1 == index {
             return self.advance(true);
         }
-        let (page, end) = self.compose(index, self.starts[index], true);
+        let (page, end, _) = self.compose(index, self.starts[index], true);
         debug_assert_eq!(end, self.starts[index + 1]);
         Some(page)
     }
 
     fn advance(&mut self, render: bool) -> Option<Page> {
         let index = self.starts.len() - 1;
-        if self.starts[index].block == self.document.blocks.len() {
+        if self.starts[index].block == self.document.blocks.len() && self.insert(index).is_none() {
             return None;
         }
-        let (page, end) = self.compose(index, self.starts[index], render);
+        let (page, end, used) = self.compose(index, self.starts[index], render);
+        self.finish_volume(index, end, used);
         debug_assert!(
             end > self.starts[index]
                 || (end == self.starts[index]
-                    && (self.leaf_gap(index, end) || self.standalone_plate(index)))
+                    && (self.leaf_gap(index, end)
+                        || self.standalone_plate(index)
+                        || self.insert(index).is_some()))
         );
         self.starts.push(end);
         Some(page)
@@ -520,6 +561,14 @@ impl LayoutSession {
             let context = &self.blocks[block];
             let text = &self.document.blocks[block].text;
             let plan = self.plan(block);
+            // The otherwise unused end-of-block cursor denotes one pending
+            // paragraph comment. It sorts after all real positions in the block.
+            if source.byte == text.len() {
+                return SourcePosition {
+                    block: block + 1,
+                    byte: 0,
+                };
+            }
             let layer = context.layer_at(source.byte);
             let mut style = plan.style;
             let mut limit = text.len();
@@ -564,6 +613,13 @@ impl LayoutSession {
                 return source;
             }
             if end == text.len() {
+                if plan
+                    .comments
+                    .as_ref()
+                    .is_some_and(|c| c.paragraph.is_some())
+                {
+                    return source;
+                }
                 source.block += 1;
                 source.byte = 0;
             }
@@ -713,7 +769,7 @@ impl LayoutSession {
         index: usize,
         mut source: SourcePosition,
         render: bool,
-    ) -> (Page, SourcePosition) {
+    ) -> (Page, SourcePosition, u16) {
         let mut samples = self.samples;
         let check_samples = !self.contents && index == samples.checked_pages;
         let mut page = Page {
@@ -721,8 +777,15 @@ impl LayoutSession {
             width: 550.0,
             height: 778.0,
             glyphs: Vec::new(),
+            flow_ink: Vec::new(),
             plates: Vec::new(),
         };
+        if self.insert(index).is_some_and(Insert::separate) {
+            if check_samples {
+                self.samples.checked_pages += 1;
+            }
+            return (page, source, 0);
+        }
         let step = 451.0 / f32::from(self.options.columns);
         let edge = match (self.options.half_rail, index % 2) {
             (false, _) => 523.5,
@@ -764,12 +827,23 @@ impl LayoutSession {
                 }
                 column += span;
             }
+            let x = edge - (f32::from(column) + 0.5) * step;
+            if render && source.byte == self.document.blocks[source.block].text.len() {
+                if let Some(a) = self
+                    .plan(source.block)
+                    .comments
+                    .as_ref()
+                    .and_then(|c| c.paragraph.as_ref())
+                {
+                    self.paragraph_ink(a, column, x, &mut page.flow_ink);
+                }
+            }
             source = self.column(source, &mut scratch, |block, kind, layer, cells| {
                 if check_samples {
                     cells.record_samples(&mut samples, block, kind, layer);
                 }
                 if render {
-                    let x = edge - (f32::from(column) + 0.5) * step;
+                    cells.draw_ink(self.plan(block), column, x, &mut page.flow_ink);
                     page.glyphs.extend(cells.glyphs(
                         &self.document.blocks[block].text,
                         block,
@@ -788,6 +862,6 @@ impl LayoutSession {
         if render {
             self.mark_names(&mut page);
         }
-        (page, source)
+        (page, source, column)
     }
 }

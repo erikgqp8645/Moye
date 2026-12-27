@@ -1,10 +1,16 @@
+import 'dart:convert';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/widgets.dart' show StringCharacters;
 
 import 'book.dart';
+import 'preferences.dart';
+
+part 'collation_draft.dart';
 
 enum Reading { left, right }
 
@@ -73,6 +79,16 @@ class Collation {
       _left = _Text(base),
       _right = _Text(other) {
     differences = _Comparison(_left.tokens, _right.tokens).compare();
+    // Hash the ordered, structured tokens and the actual alignment in the
+    // comparison isolate. A heading marker is not literal "# " in the text.
+    signature = _digest([
+      'moye-collation-v1',
+      _left.tokens,
+      _right.tokens,
+      [
+        for (final d in differences) [d.a, d.endA, d.b, d.endB, d.coarse],
+      ],
+    ]);
   }
 
   static Future<Collation> compare(Witness base, Witness other) =>
@@ -82,6 +98,7 @@ class Collation {
   final (int, int) skipped;
   final _Text _left, _right;
   late final List<Difference> differences;
+  late final String signature;
 
   Passage passage(Difference d, Reading side, {bool abbreviate = false}) {
     final (text, start, end) = side == Reading.left
@@ -170,6 +187,7 @@ class Collation {
 class _Comparison {
   _Comparison(this.a, this.b);
 
+  static const maxChanges = 10000;
   final List<String> a, b;
   final changes = <Difference>[];
   int remainingCells = 8000000;
@@ -228,7 +246,7 @@ class _Comparison {
 
   void _record(int x, int endA, int y, int endB, {bool coarse = false}) {
     if (x == endA && y == endB) return;
-    if (changes.length >= 10000) {
+    if (changes.length >= maxChanges) {
       throw const MoyeError('collation_limit', '异文超过 1 万处，请确认两本对应或分卷对勘。');
     }
     changes.add(Difference(x, endA, y, endB, coarse: coarse));

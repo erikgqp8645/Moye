@@ -1,4 +1,4 @@
-墨叶 1.7.0 · PDF 处理、离线简转繁、原页渲染与书稿插图
+墨叶 1.7.1 · PDF 处理、离线简转繁、原页渲染与书稿插图
 Third-party notices for PDF processing, Chinese conversion, page rendering, manuscripts and illustrations
 
 下列组件的许可及来源随引擎提供。字体文件的许可另随相应字库分发。

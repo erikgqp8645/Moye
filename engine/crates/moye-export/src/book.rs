@@ -1,11 +1,15 @@
-use crate::cover::{inscription, letters, rail_titles};
+use crate::cover::letters;
+use crate::inscriptions;
 use crate::{
     automatic_slip, plate_captions, title, BodyFace, Cover, CoverScheme, ExportControl,
     ExportError, Result,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use moye_layout::LayoutSession;
-use moye_model::{Block, Document, Glyph, LayoutOptions, LayoutProgress, Page, SourcePosition};
+use moye_model::{
+    Block, Document, Glyph, LayoutOptions, LayoutProgress, Page, SourcePosition,
+    FRAMELESS_RAIL_LINKS, RAIL_LINKS,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +129,12 @@ pub struct PendingBookLink {
 #[derive(Debug, Serialize)]
 pub struct BookPreview {
     pub part: BookPart,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<crate::drawing::Frame>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gloss_face: Option<BodyFace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insert: Option<&'static str>,
     #[serde(skip_serializing_if = "BodyPaper::is_none")]
     pub paper: BodyPaper,
     pub page: Option<Page>,
@@ -142,6 +152,9 @@ impl BookPreview {
     pub(super) fn new(part: BookPart, page: Option<Page>, progress: LayoutProgress) -> Self {
         Self {
             part,
+            frame: None,
+            gloss_face: None,
+            insert: None,
             paper: BodyPaper::None,
             page,
             progress,
@@ -414,6 +427,25 @@ impl BookPlan {
             let shift = if verso { 53.5 } else { -53.5 };
             page.shift_columns(shift);
         }
+        let design = self.layout.design;
+        if !design.is_default() {
+            let mut frame = crate::drawing::frame(page, self.layout, verso, part);
+            frame.ear(self.layout, verso, part, &mut preview.decorations);
+            if part == BookPart::Body {
+                preview.insert = inscriptions::matter(
+                    session,
+                    index,
+                    &self.running_title,
+                    self.layout,
+                    verso,
+                    0.,
+                    &mut frame,
+                    &mut preview.decorations,
+                );
+            }
+            preview.frame = Some(frame);
+            preview.gloss_face = design.sizes.gloss_face;
+        }
 
         let mut back = 0;
         let (section, layer) = if part == BookPart::Body {
@@ -441,6 +473,9 @@ impl BookPlan {
                 None,
             )
         };
+        if design.no_rail {
+            return Ok(preview);
+        }
         let (center, x, width) = if !folded {
             (49.75, 27.0, 45.0)
         } else if verso {
@@ -448,12 +483,27 @@ impl BookPlan {
         } else {
             (0.0, 0.0, 22.75)
         };
-        let folio = if folded { position / 2 + 1 } else { index + 1 };
-        rail_titles(
+        let mut folio = if folded { position / 2 + 1 } else { index + 1 };
+        let mut section = section.as_ref();
+        if part == BookPart::Body && !(verso && index == 0) {
+            let recto = index - usize::from(verso);
+            section = inscriptions::section(session, recto, section);
+            if design.restart {
+                let first = session.volume_first_page(recto);
+                folio = if folded {
+                    // A volume beginning on the left shares the preceding
+                    // recto's inscription. Restart on its first own fold.
+                    position / 2 - (position - index + first).div_ceil(2) + 1
+                } else {
+                    index - first + 1
+                };
+            }
+        }
+        inscriptions::titles(
             &mut preview.decorations,
             self.layout,
             &self.running_title,
-            &section,
+            section,
             center,
         );
         if let Some(label) = layer {
@@ -464,16 +514,13 @@ impl BookPlan {
                     g
                 }));
         }
-        inscription(
-            &mut preview.decorations,
-            &number(folio),
-            2,
-            center,
-            516.0,
-            13.0,
-            74.0,
-        );
-        for (y, height, index) in [(155.0, 183.0, 0), (338.0, 285.0, back)] {
+        inscriptions::folio(&mut preview.decorations, self.layout, center, folio, false);
+        let rail = if self.layout.frameless || design.no_frame || design.no_rules {
+            FRAMELESS_RAIL_LINKS
+        } else {
+            RAIL_LINKS
+        };
+        for ((y, height), index) in rail.into_iter().zip([0, back]) {
             preview.links.push(BookLink {
                 x,
                 y,

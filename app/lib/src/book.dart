@@ -1,13 +1,15 @@
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:typed_data';
-import 'dart:ui' as ui show Image;
+import 'dart:ui' as ui show Image, Offset;
 import 'dart:ui' show Rect;
 
 import 'typeface.dart';
 
 export 'typeface.dart';
 part 'annotations.dart';
+part 'design.dart';
+part 'typesetting.dart';
 
 typedef Json = Map<String, Object?>;
 typedef Source = ({int block, int byte});
@@ -471,6 +473,7 @@ class PageRanges {
 enum Punctuation {
   original('原有样式', '原样'),
   vermilion('朱色句读', '朱点'),
+  ink('墨色句读', '墨点'),
   plain('白文无标点', '白文');
 
   const Punctuation(this.label, this.shortLabel);
@@ -498,11 +501,14 @@ class LayoutOptions {
     this.topMargin = 65,
     this.bottomMargin = 65,
     this.gridRows = 0,
+    this.frameless = false,
+    this.design = const PrintDesign(),
     this.blackMouth = false,
     this.sideDouble = false,
     this.singleFrame = false,
     this.hideFishtails = false,
     this.titleWave = false,
+    this.typesetting = const Typesetting(),
   }) : punctuation =
            punctuation ??
            (vermilion ? Punctuation.vermilion : Punctuation.original);
@@ -518,11 +524,42 @@ class LayoutOptions {
   final int topMargin;
   final int bottomMargin;
   final int gridRows;
+  final bool frameless;
+  final PrintDesign design;
+  int get railMode => design.get(DesignKey.noRail)
+      ? 2
+      : halfRail
+      ? 1
+      : 0;
+  LayoutOptions withRail(int mode) => copyWith(
+    halfRail: mode == 1,
+    design: design.set(DesignKey.noRail, mode == 2),
+  );
+  bool get hasFrame => !frameless && !design.get(DesignKey.noFrame);
+  bool get hasRules => !frameless && !design.get(DesignKey.noRules);
+  LayoutOptions withBorders({
+    required bool frame,
+    required bool rules,
+    RuleInk? ruleInk,
+    int? ruleStrength,
+    int? ruleWidth,
+  }) {
+    var next = design;
+    if (frame || rules) {
+      next = next.set(DesignKey.noFrame, !frame).set(DesignKey.noRules, !rules);
+    }
+    if (ruleInk != null) next = next.set(DesignKey.ruleInk, ruleInk);
+    if (ruleStrength != null) next = next.set(DesignKey.strength, ruleStrength);
+    if (ruleWidth != null) next = next.set(DesignKey.ruleWidth, ruleWidth);
+    return copyWith(frameless: !frame && !rules, design: next);
+  }
+
   final bool blackMouth;
   final bool sideDouble;
   final bool singleFrame;
   final bool hideFishtails;
   final bool titleWave;
+  final Typesetting typesetting;
 
   LayoutOptions copyWith({
     int? columns,
@@ -536,11 +573,14 @@ class LayoutOptions {
     int? topMargin,
     int? bottomMargin,
     int? gridRows,
+    bool? frameless,
+    PrintDesign? design,
     bool? blackMouth,
     bool? sideDouble,
     bool? singleFrame,
     bool? hideFishtails,
     bool? titleWave,
+    Typesetting? typesetting,
   }) => LayoutOptions(
     columns: columns ?? this.columns,
     fontSize: fontSize ?? this.fontSize,
@@ -558,11 +598,14 @@ class LayoutOptions {
     topMargin: topMargin ?? this.topMargin,
     bottomMargin: bottomMargin ?? this.bottomMargin,
     gridRows: gridRows ?? this.gridRows,
+    frameless: frameless ?? this.frameless,
+    design: design ?? this.design,
     blackMouth: blackMouth ?? this.blackMouth,
     sideDouble: sideDouble ?? this.sideDouble,
     singleFrame: singleFrame ?? this.singleFrame,
     hideFishtails: hideFishtails ?? this.hideFishtails,
     titleWave: titleWave ?? this.titleWave,
+    typesetting: typesetting ?? this.typesetting,
   );
 
   Json toJson() => {
@@ -576,12 +619,18 @@ class LayoutOptions {
     'top_margin': topMargin,
     'bottom_margin': bottomMargin,
     'grid_rows': gridRows,
+    'frameless': frameless,
+    if (!design.isEmpty) 'design': design.toJson(),
     'black_mouth': blackMouth,
     'side_double': sideDouble,
     'single_frame': singleFrame,
     'hide_fishtails': hideFishtails,
     'title_wave': titleWave,
+    ...typesetting.toJson(),
   };
+
+  bool matches(LayoutOptions? other) =>
+      other != null && jsonEncode(toJson()) == jsonEncode(other.toJson());
 }
 
 typedef SourceBlock = ({int level, String text});
@@ -971,6 +1020,13 @@ class BookPage {
            Stamp.fromJson(s),
        ],
        annotationsVisible = result['annotations_visible'] as bool?,
+       glossFace = result['gloss_face'] == null
+           ? null
+           : BodyFace.values.byName(result['gloss_face'] as String),
+       frame = result['frame'] == null
+           ? null
+           : PrintedFrame.fromJson(result['frame'] as Json),
+       insert = result['insert'] as String?,
        annotations = AnnotationLayer.fromJson(result['annotations'] as Json?),
        links = [
          for (final l in (result['links'] as List).cast<Json>())
@@ -1043,6 +1099,30 @@ class BookPage {
   String originalAt(int index) =>
       _originals['$index'] as String? ?? glyphs[index].text;
 
+  Source? get firstDigit {
+    final digit = RegExp('^[0-9]\$');
+    return glyphs
+        .where((g) => !g.hidden && digit.hasMatch(g.text))
+        .firstOrNull
+        ?.source;
+  }
+
+  // A contraction such as 10 → 十 leaves the zero addressable by search,
+  // but tapping the printed 十 must select both source digits.
+  int selectionStart(int index) {
+    while (index > 0 && glyphs[index].contracted) {
+      index--;
+    }
+    return index;
+  }
+
+  int selectionEnd(int index) {
+    while (index + 1 < glyphs.length && glyphs[index + 1].contracted) {
+      index++;
+    }
+    return index;
+  }
+
   // Inclusive page glyph indices, not UTF-16 offsets or manuscript bytes.
   String? selectionIssue(int start, int end, {bool allowHiddenStops = false}) {
     final first = glyphs[start], last = glyphs[end];
@@ -1102,6 +1182,9 @@ class BookPage {
   final List<Glyph> decorations;
   final List<Stamp> stamps;
   final bool? annotationsVisible;
+  final BodyFace? glossFace;
+  final PrintedFrame? frame;
+  final String? insert;
   final AnnotationLayer annotations;
   final List<BookLink> links;
   final List<PendingLink> pendingLinks;
@@ -1114,10 +1197,21 @@ class BookPage {
       index == 0 &&
       links.any((l) => l.part == BookPart.contents && l.index > 0);
 
-  Iterable<Glyph> get printedGlyphs => glyphs
+  Iterable<Glyph> get printedGlyphs => _printedBody
       .followedBy(decorations)
       .followedBy(stamps.expand((s) => s.glyphs))
       .followedBy(annotations.glyphs);
+
+  Iterable<Glyph> get _printedBody sync* {
+    for (final glyph in glyphs) {
+      final forms = glyph._forms;
+      if (forms == null) {
+        yield glyph;
+      } else {
+        yield* forms;
+      }
+    }
+  }
 
   String get sourceText {
     final text = StringBuffer();
@@ -1134,6 +1228,10 @@ class BookPage {
 class Glyph {
   Glyph.fromJson(Json json)
     : text = json['text'] as String,
+      _forms = _expand(json),
+      figure = Digits.values.byName(json['figure'] as String? ?? 'original'),
+      sideStop = json['side_stop'] as bool? ?? false,
+      redWave = json['red_wave'] as bool? ?? false,
       source = (
         block: (json['source'] as Json)['block'] as int,
         byte: (json['source'] as Json)['start'] as int,
@@ -1154,9 +1252,46 @@ class Glyph {
       vermilion = json['vermilion'] as bool,
       hidden = json['hidden'] as bool,
       nameLine = json['name_line'] as bool? ?? false,
+      color = json['color'] as int?,
       wave = json['wave'] as bool;
 
+  // Keep logical slots for editing. The painter and font loader see only
+  // the individual printed characters, just like the fixed-format writers.
+  static List<Glyph>? _expand(Json json) {
+    final display = json['display'] as String?;
+    if (display == null) return null;
+    if (display.isEmpty) return const [];
+    final step = (json['advance'] as num) / display.length;
+    return [
+      for (var i = 0; i < display.length; i++)
+        Glyph.fromJson({
+          ...json,
+          'display': null,
+          'text': display[i],
+          'advance': step,
+          'y': (json['y'] as num) + step * i,
+        }),
+    ];
+  }
+
   final String text;
+  final List<Glyph>? _forms;
+  String get printed => _forms?.map((g) => g.text).join() ?? text;
+  bool get contracted => figure == Digits.han && _forms?.isEmpty == true;
+  final Digits figure;
+  final bool sideStop;
+  final bool redWave;
+  double get hitWidth => sideStop
+      ? .22 * fontSize
+      : figure == Digits.horizontal
+      ? fontSize / 1.9
+      : fontSize;
+  Rect get hitRect => Rect.fromLTWH(
+    x + (sideStop ? .52 * fontSize : 0) - hitWidth / 2,
+    y,
+    hitWidth,
+    advance,
+  );
   final Source source;
   final int endByte;
   final int column;
@@ -1172,4 +1307,5 @@ class Glyph {
   final bool hidden;
   final bool wave;
   final bool nameLine;
+  final int? color;
 }

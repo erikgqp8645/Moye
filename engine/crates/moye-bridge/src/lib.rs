@@ -1,7 +1,9 @@
 //! ABI v1. Each request transfers a document once or at most one complete page.
 
+mod annotation_list;
 mod export;
 mod manuscript;
+mod search;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use moye_edition::EditionSession;
@@ -153,9 +155,20 @@ enum Request {
     CollationSource {
         session: u64,
     },
+    FindText(search::Query),
+    Proofread {
+        session: u64,
+        from: Option<SourcePosition>,
+    },
     OpeningText {
         session: u64,
         anchors: Vec<SourcePosition>,
+    },
+    VolumeSample {
+        session: u64,
+        index: usize,
+        tail: bool,
+        plaque: bool,
     },
     Locate {
         session: u64,
@@ -206,6 +219,11 @@ enum Request {
         session: u64,
         range: Named<SourceRange>,
         expected: String,
+    },
+    AnnotationList {
+        session: u64,
+        offset: usize,
+        limit: usize,
     },
     Annotate {
         session: u64,
@@ -356,6 +374,10 @@ enum ResultData {
     Annotations {
         items: Vec<Annotation>,
     },
+    AnnotationList {
+        total: usize,
+        items: Vec<annotation_list::Entry>,
+    },
     PaperTexture {
         jpeg_base64: Option<String>,
     },
@@ -421,6 +443,13 @@ enum ResultData {
         blocks: Vec<(u8, String)>,
         skipped: usize,
     },
+    FindText {
+        hit: Option<search::Hit>,
+    },
+    Proofread {
+        items: Vec<search::Suspect>,
+        next: Option<SourcePosition>,
+    },
     OpeningText {
         paragraphs: Vec<OpeningParagraph>,
     },
@@ -476,6 +505,7 @@ impl From<LayoutError> for Error {
             LayoutError::InvalidAnnotation => "invalid_annotation",
             LayoutError::AnnotationConflict => "annotation_conflict",
             LayoutError::InvalidCorrection => "invalid_correction",
+            LayoutError::InvalidQuery => "invalid_query",
             LayoutError::InvalidIllustration => "invalid_illustration",
             LayoutError::InvalidImage => "invalid_image",
             LayoutError::ImageLimit => "image_limit",
@@ -687,10 +717,24 @@ impl Session {
             notes.annotations_visible = Some(self.layout.annotations_visible());
         }
         if page.glyphs.is_empty() {
-            notes.reserved_source = self
-                .layout
-                .page_start(page.index)
-                .map(|at| self.layout.source_position(at));
+            notes.reserved_source = page
+                .flow_ink
+                .first()
+                .map(|g| SourcePosition {
+                    block: g.source.block,
+                    byte: g.source.start,
+                })
+                .or_else(|| {
+                    if self.layout.insert(page.index).is_some() {
+                        return self.layout.volume_start(page.index).map(|block| {
+                            self.layout
+                                .source_position(SourcePosition { block, byte: 0 })
+                        });
+                    }
+                    self.layout
+                        .page_start(page.index)
+                        .map(|at| self.layout.source_position(at))
+                });
         }
         // Resolve notes and seals on the final imposed page before replacing
         // its printable coordinates with manuscript anchors for the host.
@@ -1088,9 +1132,23 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
         Request::CollationSource { session } => {
             with_session(session, |state| state.collation_source())
         }
+        Request::FindText(query) => search::find(query),
+        Request::Proofread { session, from } => search::proofread(session, from),
         Request::OpeningText { session, anchors } => {
             with_session(session, |state| state.opening_text(anchors))
         }
+        Request::VolumeSample {
+            session,
+            index,
+            tail,
+            plaque,
+        } => with_session(session, |state| {
+            Ok(ResultData::Locate {
+                index: state.layout.volume_sample(index, tail, plaque)?,
+                source: None,
+                progress: state.layout.progress(),
+            })
+        }),
         Request::Locate { session, source } => with_session(session, |state| {
             Ok(ResultData::Locate {
                 index: state.layout.locate_source(source)?,
@@ -1247,6 +1305,13 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
                 items: state.layout.annotations_at(range, &expected)?,
             })
         }),
+        Request::AnnotationList {
+            session,
+            offset,
+            limit,
+        } => with_session(session, |state| {
+            annotation_list::read(&state.layout, offset, limit)
+        }),
         Request::Annotate {
             session,
             annotation: Named(annotation),
@@ -1257,6 +1322,7 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
         }),
         Request::ShowAnnotations { session, visible } => with_session(session, |state| {
             state.layout.show_annotations(visible);
+            state.reset_book()?;
             Ok(ResultData::Progress {
                 progress: state.layout.progress(),
                 outline: None,

@@ -196,6 +196,90 @@ fn annotations_are_separate_from_printed_text_in_books_and_thread_bound_leaves()
 }
 
 #[test]
+fn flow_annotations_use_preview_positions_and_never_enter_the_epub_manuscript() {
+    use moye_model::{Annotation, AnnotationKind, Ink, SourceRange};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fonts(root);
+    let document = Document {
+        title: "江南".into(),
+        blocks: vec![
+            Block::heading(1, "柳陰"),
+            Block::paragraph("入。篙聲【舊注】"),
+            Block::paragraph("次段"),
+        ],
+        ..Default::default()
+    };
+    let mut layout = LayoutSession::new(
+        document.clone(),
+        LayoutOptions {
+            columns: 1,
+            half_rail: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (kind, text) in [
+        (AnnotationKind::Side, "有神"),
+        (AnnotationKind::Inline, "舟行之輕"),
+        (AnnotationKind::Paragraph, "轉折"),
+    ] {
+        layout
+            .annotate(
+                Annotation {
+                    range: SourceRange {
+                        block: 1,
+                        start: 0,
+                        end: 3,
+                    },
+                    kind,
+                    ink: Ink::Black,
+                    text: text.into(),
+                },
+                "入",
+                false,
+            )
+            .unwrap();
+    }
+    let book = BookOptions::default();
+    let mut plan = BookPlan::new(&layout, &book).unwrap();
+    let epub = root.join("批本.epub");
+    let html = root.join("批本.html");
+    let pdf = root.join("批本.pdf");
+    let report = export_book_pdf(&mut layout, &pdf, root, &book).unwrap();
+    assert_eq!(report.body_pages, Some(4));
+    let start = edition(&pdf).body_start();
+    export_book_epub(&mut layout, &epub, root, &book).unwrap();
+    export_book_html(&mut layout, &html, root, &book).unwrap();
+    let reader = fs::read_to_string(html).unwrap();
+    for (index, count) in [(1, 6), (2, 2)] {
+        let preview = plan.page(&mut layout, BookPart::Body, index).unwrap();
+        let page = preview.page.unwrap();
+        let ink = layout.annotation_layer(&page);
+        assert_eq!(ink.glyphs.len(), count);
+        let n = start + index + 1;
+        for xml in [
+            epub_part(&epub, &format!("p{n}.xhtml")),
+            html_page(&reader, n),
+        ] {
+            for g in &ink.glyphs {
+                assert!(xml.contains(&format!(
+                    r##"fill="#262421" transform="translate({} {})"##,
+                    g.x, g.y
+                )));
+            }
+        }
+    }
+    assert_eq!(import_file(&epub).unwrap().document, document);
+    layout.show_annotations(false);
+    let hidden = root.join("底本.epub");
+    let report = export_book_epub(&mut layout, &hidden, root, &book).unwrap();
+    assert_eq!(report.body_pages, Some(3));
+    assert_eq!(import_file(&hidden).unwrap().document, document);
+    assert!(!epub_part(&hidden, &format!("p{}.xhtml", start + 2)).contains("moye-annotation"));
+}
+
+#[test]
 fn thread_bound_is_a_separate_print_job_and_never_replaces_an_edition() {
     use moye_export::{export_thread_bound, Binding, PrintPaper};
     let dir = tempdir().unwrap();
@@ -885,6 +969,464 @@ fn woodblock_edges_and_black_mouth_match_svg_pdf_and_printed_folds() {
     let paths = lines(&print);
     assert_eq!(paths.matches("14 w\n0 707 m\n0 622.5 l").count(), 2);
     assert!(paths.contains("-478.75 707 m\n478.75 707 l"));
+}
+
+#[test]
+fn frameless_books_keep_ink_and_rail_navigation_without_blank_fish_targets() {
+    use moye_export::{export_thread_bound, Binding, PrintPaper};
+    use moye_model::{Annotation, AnnotationKind, Ink, SourceRange};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fonts(root);
+    let mut session = LayoutSession::new(
+        Document {
+            title: "溪山小集".into(),
+            blocks: vec![Block::heading(1, "溪行"), Block::paragraph("與王維同遊。")],
+            ..Default::default()
+        },
+        LayoutOptions {
+            black_mouth: true,
+            side_double: true,
+            title_wave: true,
+            half_rail: true,
+            frameless: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let range = SourceRange {
+        block: 1,
+        start: 3,
+        end: 9,
+    };
+    session.set_name(range, true).unwrap();
+    session
+        .annotate(
+            Annotation {
+                range,
+                kind: AnnotationKind::Sideline,
+                ink: Ink::Vermilion,
+                text: String::new(),
+            },
+            "王維",
+            false,
+        )
+        .unwrap();
+    let book = BookOptions::default();
+    let pdf = root.join("無界.pdf");
+    let epub = root.join("無界.epub");
+    let html = root.join("無界.html");
+    let print = root.join("折.pdf");
+    export_book_pdf(&mut session, &pdf, root, &book).unwrap();
+    let reopened = edition(&pdf);
+    assert_eq!(reopened.body_start(), 2);
+    assert_eq!(reopened.links()[1][0].target, 2);
+    for links in &reopened.links()[1..] {
+        let [.., home, back] = links.as_slice() else {
+            panic!()
+        };
+        assert_eq!((home.target, back.target), (1, 1));
+        assert!(home.y >= 180. && back.y + back.height <= 598.);
+    }
+    export_thread_bound(
+        &mut session,
+        &print,
+        root,
+        &book,
+        Binding {
+            paper: PrintPaper::A4,
+            max_leaves: None,
+            colophon: false,
+        },
+        &ExportControl::default(),
+    )
+    .unwrap();
+    for path in [pdf, print] {
+        let paths = streams(&fs::read(path).unwrap())
+            .filter_map(|s| String::from_utf8(s).ok())
+            .collect::<String>();
+        assert!(!paths.contains("14 w\n") && !paths.contains("0.45 w\n"));
+        assert!(!paths.contains(" 722 m\n") && !paths.contains(" 727 m\n"));
+        assert!(paths.contains("0.41 G") && paths.contains("/Artifact BMC"));
+    }
+    export_book_epub(&mut session, &epub, root, &book).unwrap();
+    export_book_html(&mut session, &html, root, &book).unwrap();
+    let html = fs::read_to_string(html).unwrap();
+    for page in [epub_part(&epub, "p1.xhtml"), html_page(&html, 1)] {
+        assert!(page.contains("moye-cover") && page.contains("stroke-width="));
+    }
+    for n in [2, 3] {
+        for page in [
+            epub_part(&epub, &format!("p{n}.xhtml")),
+            html_page(&html, n),
+        ] {
+            assert!(!page.contains("<polygon") && !page.contains("<path d=\"M"));
+            assert!(page.contains("moye-decoration") && page.contains("pointer-events=\"all\""));
+            if n == 3 {
+                assert_eq!(page.matches("stroke=\"#696969\"").count(), 4);
+                assert!(page.contains("moye-annotation"));
+            }
+        }
+    }
+    let body = root.join("正文.epub");
+    let mut plain = self::session();
+    plain
+        .reconfigure(LayoutOptions {
+            frameless: true,
+            ..plain.options()
+        })
+        .unwrap();
+    export_epub(&mut plain, &body, root).unwrap();
+    assert!(!epub_part(&body, "p2.xhtml").contains("pointer-events=\"all\""));
+}
+
+#[test]
+fn designed_volumes_keep_the_same_source_in_books_and_folded_print() {
+    use moye_export::{export_thread_bound, Binding, PrintPaper};
+    use moye_model::{
+        Colophon, Design, Ending, FolioStyle, Opener, RailSubtitle, RailTitle, RuleInk,
+    };
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    fonts(dir);
+    let document = Document {
+        title: "秋集【附校】".into(),
+        blocks: vec![
+            Block::heading(1, "卷一"),
+            Block::paragraph("春風【小注】"),
+            Block::heading(1, "卷二"),
+            Block::paragraph("山河。"),
+        ],
+        ..Default::default()
+    };
+    let mut layout = LayoutSession::new(
+        document.clone(),
+        LayoutOptions {
+            half_rail: true,
+            columns: 2,
+            design: Design {
+                opener: Opener::Title,
+                ending: Ending::BookVolume,
+                gap: 2,
+                seal: "校".try_into().unwrap(),
+                intaglio: true,
+                colophon: Colophon::Double,
+                new_leaf: true,
+                title: RailTitle::Custom,
+                custom_title: "選本".try_into().unwrap(),
+                subtitle: RailSubtitle::Volume,
+                folio: FolioStyle::Arabic,
+                start: 12,
+                restart: true,
+                rule_ink: RuleInk::Red,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let book = BookOptions::default();
+    let mut plan = BookPlan::new(&layout, &book).unwrap();
+    plan.align_body(&mut layout).unwrap();
+    for (i, name) in [(0, "卷一"), (2, "卷二")] {
+        let at = layout.locate(SourcePosition { block: i, byte: 0 }).unwrap();
+        let face = plan.page(&mut layout, BookPart::Body, at).unwrap();
+        assert_eq!(face.page.unwrap().glyphs[0].source.block, i);
+        let start = layout.volume_sample(at, false, false).unwrap();
+        let end = layout.volume_sample(at, true, false).unwrap();
+        let plaque = layout.volume_sample(at, true, true).unwrap();
+        assert!(start < at && at < end && end < plaque);
+        let face = plan.page(&mut layout, BookPart::Body, end).unwrap();
+        assert_eq!(face.insert, Some("卷尾题"));
+        let words = face
+            .decorations
+            .iter()
+            .map(|g| g.text.as_str())
+            .collect::<String>();
+        assert!(words.starts_with(&format!("秋集{name}終校選本{name}")));
+        assert!(face.decorations.iter().any(|g| g.color == Some(0xffffff)));
+        let card = plan.page(&mut layout, BookPart::Body, plaque).unwrap();
+        assert!(!card.verso);
+        assert_eq!(card.frame.unwrap().boxes.len(), 2);
+        let recto =
+            start + usize::from(plan.page(&mut layout, BookPart::Body, start).unwrap().verso);
+        let a = plan.page(&mut layout, BookPart::Body, recto).unwrap();
+        let b = plan.page(&mut layout, BookPart::Body, recto + 1).unwrap();
+        for face in [a, b] {
+            let rail = face
+                .decorations
+                .iter()
+                .filter(|g| g.x == 0. || g.x == 550.)
+                .map(|g| g.text.as_str())
+                .collect::<String>();
+            assert_eq!(rail, format!("選本{name}12"));
+        }
+    }
+    let pdf = dir.join("書.pdf");
+    let epub = dir.join("書.epub");
+    let html = dir.join("書.html");
+    let total = export_book_pdf(&mut layout, &pdf, dir, &book)
+        .unwrap()
+        .pages;
+    assert_eq!(edition(&pdf).links().len(), total);
+    assert_eq!(
+        export_book_epub(&mut layout, &epub, dir, &book)
+            .unwrap()
+            .pages,
+        total
+    );
+    assert_eq!(import_file(&epub).unwrap().document, document);
+    assert_eq!(
+        export_book_html(&mut layout, &html, dir, &book)
+            .unwrap()
+            .pages,
+        total
+    );
+    let html = fs::read_to_string(html).unwrap();
+    let n = edition(&pdf).body_start() + layout.volume_sample(0, true, false).unwrap() + 1;
+    for svg in [
+        html_page(&html, n),
+        epub_part(&epub, &format!("p{n}.xhtml")),
+    ] {
+        assert!(svg.contains("fill=\"#ffffff\"") && svg.contains("fill=\"#b83224\""));
+        assert!(svg.contains(">終</text>"));
+    }
+    let print = dir.join("線裝.pdf");
+    let (result, _) = export_thread_bound(
+        &mut layout,
+        &print,
+        dir,
+        &book,
+        Binding {
+            paper: PrintPaper::A4,
+            max_leaves: None,
+            colophon: false,
+        },
+        &ExportControl::default(),
+    )
+    .unwrap();
+    assert_eq!(result.body_pages, layout.progress().total_pages);
+    let data = streams(&fs::read(print).unwrap())
+        .filter_map(|s| String::from_utf8(s).ok())
+        .collect::<String>();
+    assert!(data.contains("1 1 1 rg"));
+    layout
+        .reconfigure(LayoutOptions {
+            design: Design {
+                no_rail: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let path = dir.join("無版心.pdf");
+    export_book_pdf(&mut layout, &path, dir, &book).unwrap();
+    let reopened = edition(&path);
+    assert!(reopened.links()[reopened.body_start()].is_empty());
+}
+
+#[test]
+fn last_paragraph_ink_precedes_volume_endings_in_preview_and_all_editions() {
+    use moye_export::{export_thread_bound, Binding, PrintPaper};
+    use moye_model::{
+        Annotation, AnnotationKind, BookMarks, Colophon, Design, Digits, Ending, Ink, Opener,
+        SourceRange,
+    };
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    fonts(dir);
+    let mut layout = LayoutSession::new(
+        Document {
+            title: "山水".into(),
+            blocks: vec![
+                Block::heading(1, "卷一"),
+                Block::paragraph("甲"),
+                Block::heading(1, "卷二"),
+                Block::paragraph("乾隆25年《山》。"),
+            ],
+            ..Default::default()
+        },
+        LayoutOptions {
+            columns: 1,
+            half_rail: true,
+            punctuation: Punctuation::Ink,
+            book_marks: BookMarks::Wave,
+            red_book_wave: true,
+            digits: Digits::Horizontal,
+            design: Design {
+                opener: Opener::Title,
+                ending: Ending::BookVolume,
+                colophon: Colophon::Single,
+                new_leaf: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (block, start, word, kind, text) in [
+        (1, 0, "甲", AnnotationKind::Paragraph, "初評"),
+        (3, 6, "25", AnnotationKind::Inline, "一作廿五"),
+        (3, 6, "25", AnnotationKind::Paragraph, "終評"),
+    ] {
+        layout
+            .annotate(
+                Annotation {
+                    range: SourceRange {
+                        block,
+                        start,
+                        end: start + word.len(),
+                    },
+                    kind,
+                    ink: Ink::Vermilion,
+                    text: text.into(),
+                },
+                word,
+                false,
+            )
+            .unwrap();
+    }
+    layout
+        .replace(
+            SourceRange {
+                block: 3,
+                start: 7,
+                end: 8,
+            },
+            "5",
+            "6",
+        )
+        .unwrap();
+    let book = BookOptions::default();
+    let mut plan = BookPlan::new(&layout, &book).unwrap();
+    plan.align_body(&mut layout).unwrap();
+    let first = layout.locate(SourcePosition { block: 1, byte: 0 }).unwrap();
+    let first_end = layout.volume_sample(first, true, false).unwrap();
+    assert_eq!(first_end, first + 2);
+    assert_eq!(layout.volume_title(first_end), "卷一");
+    let last = layout.locate(SourcePosition { block: 3, byte: 6 }).unwrap();
+    assert!(layout.progress().total_pages.is_none());
+    let (print, _) = export_thread_bound(
+        &mut layout,
+        &dir.join("線裝.pdf"),
+        dir,
+        &book,
+        Binding {
+            paper: PrintPaper::A4,
+            max_leaves: None,
+            colophon: false,
+        },
+        &ExportControl::default(),
+    )
+    .unwrap();
+    let end = layout.volume_sample(last, true, false).unwrap();
+    let plaque = layout.volume_sample(last, true, true).unwrap();
+    assert_eq!(end, last + 2);
+    assert!(plaque > end);
+    assert_eq!(print.body_pages, Some(plaque + 1));
+    assert_eq!(layout.volume_title(plaque), "卷二");
+    let leaf = plan
+        .page(&mut layout, BookPart::Body, last)
+        .unwrap()
+        .page
+        .unwrap();
+    let pair = &leaf.glyphs[2..4];
+    assert!(pair.iter().all(|g| g.figure == Digits::Horizontal));
+    assert_eq!(pair[0].y, pair[1].y);
+    assert_eq!(pair[1].text, "6");
+    assert!(leaf.flow_ink[0].y > pair[0].y && leaf.flow_ink[0].vermilion);
+    let pdf = dir.join("校本.pdf");
+    let epub = dir.join("校本.epub");
+    let html = dir.join("校本.html");
+    for report in [
+        export_book_pdf(&mut layout, &pdf, dir, &book).unwrap(),
+        export_book_epub(&mut layout, &epub, dir, &book).unwrap(),
+        export_book_html(&mut layout, &html, dir, &book).unwrap(),
+    ] {
+        assert_eq!(report.body_pages, Some(plaque + 1));
+    }
+    let n = edition(&pdf).body_start() + last + 1;
+    let html = fs::read_to_string(html).unwrap();
+    for i in [n, n + 1, n + 2] {
+        for svg in [
+            epub_part(&epub, &format!("p{i}.xhtml")),
+            html_page(&html, i),
+        ] {
+            assert_eq!(svg.contains("moye-annotation"), i != n + 2);
+            if i == n {
+                assert!(svg.contains("stroke=\"#b83224\""));
+                assert!(svg.contains(">6</text>"));
+                assert!(!svg.contains("fill=\"#b83224\">。</text>"));
+            }
+        }
+    }
+    assert_eq!(
+        import_file(&epub).unwrap().document,
+        *layout.source_document()
+    );
+    layout.show_annotations(false);
+    let moved = layout.locate(SourcePosition { block: 3, byte: 6 }).unwrap();
+    let body = layout.page(moved).unwrap();
+    assert!(body.flow_ink.is_empty());
+    assert_eq!(body.glyphs[3].text, "6");
+    assert_eq!(layout.volume_title(moved), "卷二");
+    assert_eq!(layout.volume_sample(moved, true, false).unwrap(), moved + 1);
+    layout.undo().unwrap();
+    assert_eq!(layout.source_document().blocks[3].text, "乾隆25年《山》。");
+}
+
+#[test]
+fn printed_numerals_and_book_lines_match_in_fixed_formats() {
+    use moye_model::{BookMarks, Digits, QuoteStyle};
+    let dir = tempdir().unwrap();
+    fonts(dir.path());
+    let raw = "第12卷“《山水》”乾隆25年，2026年10月。";
+    let mut layout = LayoutSession::new(
+        Document {
+            blocks: vec![Block::paragraph(raw)],
+            ..Default::default()
+        },
+        LayoutOptions {
+            digits: Digits::Han,
+            volume_digits: Some(Digits::Horizontal),
+            quote_style: QuoteStyle::Corner,
+            book_marks: BookMarks::Wave,
+            red_book_wave: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let page = layout.page(0).unwrap();
+    let pair = &page.glyphs[1..3];
+    let pdf = dir.path().join("校本.pdf");
+    export_pdf(&mut layout, &pdf, dir.path()).unwrap();
+    let paths = streams(&fs::read(pdf).unwrap())
+        .filter_map(|s| String::from_utf8(s).ok())
+        .collect::<String>();
+    assert_eq!(paths.matches("\n1 0 0 1 ").count(), 2);
+    assert!(paths.contains("0.722 0.196 0.141 RG"));
+    let epub = dir.path().join("校本.epub");
+    export_epub(&mut layout, &epub, dir.path()).unwrap();
+    let html = dir.path().join("校本.html");
+    export_html(&mut layout, &html, dir.path()).unwrap();
+    for svg in [
+        epub_part(&epub, "p1.xhtml"),
+        html_page(&fs::read_to_string(html).unwrap(), 1),
+    ] {
+        for g in pair {
+            assert!(svg.contains(&format!("translate({} {}) rotate(90)", g.x, g.y)));
+        }
+        let text: String = svg
+            .split("</text>")
+            .filter_map(|s| s.rsplit_once('>').map(|(_, t)| t))
+            .collect();
+        assert!(
+            text.contains("第12卷「《山水》」乾隆二十五年，二〇二六年十月。"),
+            "{text}"
+        );
+        assert_eq!(svg.matches("stroke=\"#b83224\"").count(), 2);
+    }
+    assert_eq!(layout.source_document().blocks[0].text, raw);
 }
 
 #[test]

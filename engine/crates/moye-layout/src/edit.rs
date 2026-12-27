@@ -112,6 +112,9 @@ impl LayoutSession {
                         self.document.blocks[i].text.len()
                     },
                 });
+                if cut.start == cut.end {
+                    continue;
+                }
                 if self.source_document().blocks[cut.block]
                     .text
                     .get(cut.start..cut.end)
@@ -121,6 +124,9 @@ impl LayoutSession {
                 }
                 cuts.push(cut);
             }
+        }
+        if cuts.is_empty() {
+            return Err(LayoutError::EmptyFace);
         }
         let visible = self.document.blocks.len();
         let (blocks, units) = self.source_blocks_mut();

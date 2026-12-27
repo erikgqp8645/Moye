@@ -51,6 +51,7 @@ class SheetPainter extends CustomPainter {
     this.selection,
     this.noteTarget,
     this.sampleTarget,
+    this.differences = const {},
     this.coverRgb,
   });
 
@@ -61,6 +62,7 @@ class SheetPainter extends CustomPainter {
   final ColumnRange? selection;
   final Source? noteTarget;
   final Source? sampleTarget;
+  final Set<Source> differences;
   final int? coverRgb;
 
   static const _ink = Color(0xff272521);
@@ -180,7 +182,34 @@ class SheetPainter extends CustomPainter {
           fit: BoxFit.fill,
         );
       }
-      _frame(canvas);
+      if (page.frame case final frame?) {
+        for (final (a, b, width, rgb) in frame.rules) {
+          canvas.drawLine(
+            a,
+            b,
+            Paint()
+              ..color = Color(0xff000000 | rgb)
+              ..strokeWidth = width,
+          );
+        }
+        for (final points in frame.fish) {
+          canvas.drawPath(
+            Path()..addPolygon(points, true),
+            Paint()..color = _ink,
+          );
+        }
+        for (final (box, width, rgb) in frame.boxes) {
+          canvas.drawRect(
+            box,
+            Paint()
+              ..color = Color(0xff000000 | rgb)
+              ..style = width == 0 ? PaintingStyle.fill : PaintingStyle.stroke
+              ..strokeWidth = width,
+          );
+        }
+      } else if (!options.frameless) {
+        _frame(canvas);
+      }
       for (final plate in page.plates) {
         paintImage(
           canvas: canvas,
@@ -191,16 +220,29 @@ class SheetPainter extends CustomPainter {
       }
     }
     if (sampleTarget != null) {
-      for (final glyph in page.glyphs) {
-        if (glyph.hidden || glyph.source != sampleTarget) continue;
+      for (final (index, slot) in page.glyphs.indexed) {
+        if (slot.source != sampleTarget) continue;
+        final glyph = page.glyphs[page.selectionStart(index)];
+        // A white-text stop occupies no cell. Mark its baseline, not the next glyph.
+        final box = glyph.hidden
+            ? Rect.fromCenter(
+                center: Offset(glyph.x, glyph.y),
+                width: glyph.fontSize,
+                height: 3,
+              )
+            : glyph.hitRect.inflate(2);
         canvas.drawRRect(
-          RRect.fromRectAndRadius(
-            _box(glyph).inflate(2),
-            const Radius.circular(4),
-          ),
+          RRect.fromRectAndRadius(box, const Radius.circular(4)),
           Paint()..color = const Color(0x90ffc65a),
         );
         break;
+      }
+    }
+    if (differences.isNotEmpty) {
+      final fill = Paint()..color = const Color(0x301c604a);
+      for (final glyph in page.glyphs) {
+        if (!differences.contains(glyph.source) || glyph.hidden) continue;
+        canvas.drawRect(glyph.hitRect, fill);
       }
     }
     if (noteTarget != null) {
@@ -281,6 +323,7 @@ class SheetPainter extends CustomPainter {
         }
         final color =
             coverInk ??
+            (g.color == null ? null : Color(0xff000000 | g.color!)) ??
             (g.vermilion ? _red : (family == woodFamily ? _lightInk : _ink));
         final display = page.displayText(g.text);
         final key = (display, g.fontSize, family, color);
@@ -369,7 +412,7 @@ class SheetPainter extends CustomPainter {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = .021 * g.fontSize
-        ..color = const Color(0xff696861),
+        ..color = g.redWave ? _red : const Color(0xff696861),
     );
   }
 
@@ -434,6 +477,7 @@ class SheetPainter extends CustomPainter {
       coverRgb != oldDelegate.coverRgb ||
       noteTarget != oldDelegate.noteTarget ||
       sampleTarget != oldDelegate.sampleTarget ||
+      differences != oldDelegate.differences ||
       selection != oldDelegate.selection;
 }
 

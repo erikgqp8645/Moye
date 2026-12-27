@@ -3,8 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 mod annotation;
+mod design;
 mod flow;
 pub use annotation::*;
+pub use design::*;
 pub use flow::{FlowChoice, FlowSettings, ParagraphFlow, ReadingLayer, StartRule};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,7 +186,64 @@ pub enum Punctuation {
     #[default]
     Original,
     Vermilion,
+    Ink,
     Plain,
+}
+
+impl Punctuation {
+    pub fn dotted(self) -> bool {
+        matches!(self, Self::Vermilion | Self::Ink)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopPosition {
+    #[default]
+    Auto,
+    Lower,
+    Side,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuoteStyle {
+    #[default]
+    Auto,
+    Original,
+    Corner,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookMarks {
+    #[default]
+    Auto,
+    Original,
+    Wave,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Digits {
+    #[default]
+    Original,
+    Horizontal,
+    Han,
+}
+
+fn default_value<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+fn default_limit(value: &u8) -> bool {
+    *value == 2
+}
+
+fn protected(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -202,11 +261,42 @@ pub struct LayoutOptions {
     pub bottom_margin: u8,
     /// Fixed cells per ordinary body column; zero keeps proportional flow.
     pub grid_rows: u8,
+    /// Suppress inner-page ornament ink without changing its stored style.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub frameless: bool,
     pub black_mouth: bool,
     pub side_double: bool,
     pub single_frame: bool,
     pub hide_fishtails: bool,
     pub title_wave: bool,
+    #[serde(skip_serializing_if = "Design::is_default")]
+    pub design: Design,
+    #[serde(skip_serializing_if = "default_value")]
+    pub stop_position: StopPosition,
+    #[serde(skip_serializing_if = "default_value")]
+    pub full_stops: bool,
+    #[serde(skip_serializing_if = "default_value")]
+    pub quote_style: QuoteStyle,
+    #[serde(skip_serializing_if = "default_value")]
+    pub book_marks: BookMarks,
+    #[serde(skip_serializing_if = "default_value")]
+    pub red_book_wave: bool,
+    #[serde(skip_serializing_if = "default_value")]
+    pub digits: Digits,
+    #[serde(skip_serializing_if = "default_limit")]
+    pub digit_limit: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub era_digits: Option<Digits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year_digits: Option<Digits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_digits: Option<Digits>,
+    #[serde(skip_serializing_if = "default_value")]
+    pub note_digits: Digits,
+    #[serde(skip_serializing_if = "protected")]
+    pub protect_decimals: bool,
+    #[serde(skip_serializing_if = "protected")]
+    pub protect_codes: bool,
 }
 
 impl Default for LayoutOptions {
@@ -222,14 +312,34 @@ impl Default for LayoutOptions {
             top_margin: 65,
             bottom_margin: 65,
             grid_rows: 0,
+            frameless: false,
             black_mouth: false,
             side_double: false,
             single_frame: false,
             hide_fishtails: false,
             title_wave: false,
+            design: Design::default(),
+            stop_position: StopPosition::Auto,
+            full_stops: false,
+            quote_style: QuoteStyle::Auto,
+            book_marks: BookMarks::Auto,
+            red_book_wave: false,
+            digits: Digits::Original,
+            digit_limit: 2,
+            era_digits: None,
+            year_digits: None,
+            volume_digits: None,
+            note_digits: Digits::Original,
+            protect_decimals: true,
+            protect_codes: true,
         }
     }
 }
+
+/// (Top, height) in points for the two printed return links, also checked
+/// when a finished PDF is reopened. Unruled leaves link the inscriptions only.
+pub const RAIL_LINKS: [(f32, f32); 2] = [(155., 183.), (338., 285.)];
+pub const FRAMELESS_RAIL_LINKS: [(f32, f32); 2] = [(198., 135.), (350., 240.)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -244,6 +354,9 @@ pub enum Lane {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Glyph {
     pub text: String,
+    /// Optional printed substitution, never used as a manuscript coordinate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
     pub source: SourceRange,
     pub column: u16,
     pub x: f32,
@@ -262,7 +375,16 @@ pub struct Glyph {
     pub hidden: bool,
     pub wave: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub red_wave: bool,
+    /// A logical source digit may print a numeral and its place unit.
+    #[serde(default, skip_serializing_if = "default_value")]
+    pub figure: Digits,
+    #[serde(default, skip_serializing_if = "default_value")]
+    pub side_stop: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub name_line: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
 }
 
 /// An editorial seal. Its glyphs are ornaments, not extra manuscript text.
@@ -302,13 +424,16 @@ pub struct Page {
     pub width: f32,
     pub height: f32,
     pub glyphs: Vec<Glyph>,
+    /// Positioned during composition, delivered separately in AnnotationLayer.
+    #[serde(skip)]
+    pub flow_ink: Vec<Glyph>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plates: Vec<PlacedPlate>,
 }
 
 impl Page {
     pub fn shift_columns(&mut self, shift: f32) {
-        for glyph in &mut self.glyphs {
+        for glyph in self.glyphs.iter_mut().chain(&mut self.flow_ink) {
             glyph.x += shift;
         }
         for plate in &mut self.plates {

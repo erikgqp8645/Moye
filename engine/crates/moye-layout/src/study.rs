@@ -9,7 +9,7 @@ use crate::{
     LayoutSession,
 };
 use moye_model::{
-    Block, BlockKind, Document, Glyph, Lane, OutlineEntry, Page, Punctuation, ReadingLayer, Stamp,
+    Block, BlockKind, Document, Glyph, Lane, OutlineEntry, Page, ReadingLayer, Stamp,
 };
 use std::{borrow::Cow, cell::OnceCell, num::NonZeroUsize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -232,7 +232,7 @@ fn digit(c: char) -> Option<usize> {
     }
 }
 
-fn numeral(raw: &str) -> String {
+pub(super) fn numeral(raw: &str) -> String {
     const DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
     let Some(n) = raw.chars().try_fold(0, |n, c| Some(n * 10 + digit(c)?)) else {
         return raw.to_owned();
@@ -448,8 +448,7 @@ impl LayoutSession {
         let mut sections = Vec::new();
         while let Some((i, c)) = headings.next() {
             let end = headings.peek().map_or(self.blocks.len(), |&(j, _)| j);
-            let imprint =
-                c.layer == Layer::Work && self.options.punctuation == Punctuation::Vermilion;
+            let imprint = c.layer == Layer::Work && self.options.punctuation.dotted();
             if c.level == 1
                 || self.study()
                     && (c.genre.is_some() || !imprint && !self.notes.in_blocks(i..end).is_empty())
@@ -465,7 +464,7 @@ impl LayoutSession {
     pub fn rail(&self, page: &Page) -> (Cow<'_, str>, Option<&'static str>) {
         let Some(first_block) = page.glyphs.first().map(|g| g.source.block).or_else(|| {
             self.page_start(page.index)
-                .filter(|_| !page.plates.is_empty())
+                .filter(|_| !page.plates.is_empty() || !page.flow_ink.is_empty())
                 .map(|s| s.block)
         }) else {
             return (Cow::Borrowed("正文"), None);
@@ -496,7 +495,7 @@ impl LayoutSession {
         } else {
             &[]
         };
-        let marks = (self.options.punctuation == Punctuation::Vermilion && text.contains('【'))
+        let marks = (self.options.punctuation.dotted() && text.contains('【'))
             .then(|| self.plan(heading).markup());
         (clean_title(text, endpoints, marks), layer)
     }
@@ -517,8 +516,7 @@ impl LayoutSession {
                     self.notes.in_block(block),
                     None,
                 );
-                let mut title = if context.layer == Layer::Work
-                    && self.options.punctuation == Punctuation::Vermilion
+                let mut title = if context.layer == Layer::Work && self.options.punctuation.dotted()
                 {
                     Imprint::parse(&text).map_or_else(|| text.to_string(), |work| work.label())
                 } else {
@@ -595,6 +593,7 @@ impl LayoutSession {
                 .enumerate()
                 .map(|(i, c)| Glyph {
                     text: c.to_string(),
+                    display: None,
                     source: g.source,
                     column: g.column,
                     x: center,
@@ -608,7 +607,11 @@ impl LayoutSession {
                     vermilion: true,
                     hidden: false,
                     wave: false,
+                    red_wave: false,
+                    side_stop: false,
+                    figure: Default::default(),
                     name_line: false,
+                    color: None,
                 })
                 .collect();
             stamps.push(Stamp {

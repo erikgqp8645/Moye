@@ -14,6 +14,15 @@ import 'book.dart';
 import 'files.dart' show isManuscript;
 import 'preferences.dart';
 import 'scan_draft.dart';
+import 'text_search.dart';
+
+typedef AnnotationEntry = ({
+  BookAnnotation annotation,
+  String before,
+  String selected,
+  String after,
+});
+typedef AnnotationBatch = ({int total, List<AnnotationEntry> items});
 
 class Engine {
   Engine._();
@@ -141,6 +150,29 @@ class Engine {
 
   Future<Witness> collationSource(int session) =>
       _send({'op': 'collation_source', 'session': session});
+
+  Future<ProofBatch> proofread(int session, Source? from) => _send({
+    'op': 'proofread',
+    'session': session,
+    if (from != null) 'from': {'block': from.block, 'byte': from.byte},
+  });
+
+  Future<TextHit?> findText(
+    int session,
+    String query, {
+    Source? from,
+    bool backwards = false,
+    bool scripts = false,
+    bool variants = false,
+  }) async => (await _send<({TextHit? hit})>({
+    'op': 'find_text',
+    'session': session,
+    'query': query,
+    if (from != null) 'from': {'block': from.block, 'byte': from.byte},
+    'backwards': backwards,
+    'scripts': scripts,
+    'variants': variants,
+  })).hit;
 
   Future<List<OpeningParagraph>> openingText(
     int session,
@@ -298,6 +330,19 @@ class Engine {
     if (part != BookPart.cover) 'render_scale': Edition.renderScale,
   }).then(_withTexture);
 
+  Future<int> volumeSample(
+    int session,
+    int index, {
+    required bool tail,
+    required bool plaque,
+  }) => _send({
+    'op': 'volume_sample',
+    'session': session,
+    'index': index,
+    'tail': tail,
+    'plaque': plaque,
+  });
+
   Future<int> locate(int session, Source source) => _send({
     'op': 'locate',
     'session': session,
@@ -432,6 +477,14 @@ class Engine {
     });
     return reply.items;
   }
+
+  Future<AnnotationBatch> annotationList(int session, int offset, int limit) =>
+      _send({
+        'op': 'annotation_list',
+        'session': session,
+        'offset': offset,
+        'limit': limit,
+      });
 
   Future<OpenBook> annotate(
     int session,
@@ -706,6 +759,19 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
             BookAnnotation.fromJson(a),
         ],
       );
+    case 'annotation_list':
+      return (
+        total: result['total'] as int,
+        items: <AnnotationEntry>[
+          for (final a in (result['items'] as List).cast<Json>())
+            (
+              annotation: BookAnnotation.fromJson(a),
+              before: a['before'] as String,
+              selected: a['selected'] as String,
+              after: a['after'] as String,
+            ),
+        ],
+      );
     case 'opening_text':
       return (
         paragraphs: <OpeningParagraph>[
@@ -729,6 +795,20 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
             (level: block.first as int, text: block.last as String),
         ],
         skipped: result['skipped'] as int,
+      );
+    case 'find_text':
+      final hit = result['hit'] as Json?;
+      return (hit: hit == null ? null : TextHit.fromJson(hit));
+    case 'proofread':
+      final next = result['next'] as Json?;
+      return (
+        items: [
+          for (final item in (result['items'] as List).cast<Json>())
+            ProofSuspect.fromJson(item),
+        ],
+        next: next == null
+            ? null
+            : (block: next['block'] as int, byte: next['byte'] as int),
       );
     case 'paper_texture':
     case 'cover_texture':
@@ -840,6 +920,7 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
               ),
         progress: progress(),
       );
+    case 'volume_sample':
     case 'locate':
       return result['index'] as int;
     case 'locate_retained':

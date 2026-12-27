@@ -107,7 +107,7 @@ fn a_standalone_plate_clears_only_its_own_column_rules() {
                 .unwrap()
                 .rules
                 .iter()
-                .filter(|&&((x, _), _, w)| w == 0.45 && (x < 0.) == back)
+                .filter(|&&((x, _), _, w, _)| w == 0.45 && (x < 0.) == back)
                 .count()
         };
         assert_eq!(rules(reverse), 1);
@@ -435,7 +435,7 @@ fn folding_left_under_right_preserves_the_two_reading_grids() {
                         "乙松泉丙松泉"
                     }
                 );
-                for &((x, _), (u, _), weight) in &frame.rules {
+                for &((x, _), (u, _), weight, _) in &frame.rules {
                     let ink = fold + (x.abs().max(u.abs()) + weight / 2.) * s;
                     assert!((width - ink) * 25.4 / 72. > 18.);
                 }

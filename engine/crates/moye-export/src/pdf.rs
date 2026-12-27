@@ -215,7 +215,13 @@ fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
     }
     if let Some(frame) = &sheet.frame {
         c.set_stroke_gray(0.15).set_fill_gray(0.15);
-        for &((x, y), (u, v), width) in &frame.rules {
+        let mut last = 0x262626;
+        for &((x, y), (u, v), width, color) in &frame.rules {
+            if last != color {
+                let (r, g, b) = rgb(color);
+                c.set_stroke_rgb(r, g, b);
+                last = color;
+            }
             c.set_line_width(width)
                 .move_to(x, h - y)
                 .line_to(u, h - v)
@@ -235,6 +241,19 @@ fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
             }
             c.close_path().fill_nonzero();
         }
+        for &(x, y, w, height, stroke, color) in &frame.boxes {
+            let (r, g, b) = rgb(color);
+            if stroke == 0. {
+                c.set_fill_rgb(r, g, b)
+                    .rect(x, h - y - height, w, height)
+                    .fill_nonzero();
+            } else {
+                c.set_stroke_rgb(r, g, b)
+                    .set_line_width(stroke)
+                    .rect(x, h - y - height, w, height)
+                    .stroke();
+            }
+        }
     }
     let mut notes = sheet.notes.iter().map(|n| n.source).peekable();
     let mut pitch = None;
@@ -252,7 +271,9 @@ fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
         // PDFKit assigns a zero-width mark on a link's lower edge to the
         // marker above. Only disambiguate a mark sharing the next text origin:
         // doing so over a short red stop can reorder the two when copying.
-        let advance = if let Some(step) = pitch {
+        let horizontal = pitch
+            .or_else(|| (g.figure == moye_model::Digits::Horizontal).then_some(g.font_size / 1.9));
+        let advance = if let Some(step) = horizontal {
             TextAdvance::Marker(step)
         } else if marker_end == Some((g.source.block, g.column))
             && g.hidden
@@ -282,7 +303,12 @@ fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
                 .stroke();
         }
         if g.wave && !g.hidden {
-            c.set_stroke_gray(0.41).set_line_width(0.021 * size);
+            if g.red_wave {
+                c.set_stroke_rgb(0.722, 0.196, 0.141);
+            } else {
+                c.set_stroke_gray(0.41);
+            }
+            c.set_line_width(0.021 * size);
             for [(x, y), (a, b), (d, e), (u, v)] in wave(g) {
                 c.move_to(x, h - y).cubic_to(a, h - b, d, h - e, u, h - v);
             }
@@ -296,7 +322,10 @@ fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
                 .line_to(u, h - v)
                 .stroke();
         }
-        if g.vermilion {
+        if let Some(color) = g.color {
+            let (r, g, b) = rgb(color);
+            c.set_fill_rgb(r, g, b);
+        } else if g.vermilion {
             c.set_fill_rgb(0.722, 0.196, 0.141);
         } else if letter.font == "InkWood" {
             c.set_fill_gray(0.41);
@@ -308,7 +337,7 @@ fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
         let matrix = if g.upright {
             let (x, y) = crate::upright_origin(g);
             [1., 0., 0., 1., x, h - y]
-        } else if let Some(step) = pitch {
+        } else if let Some(step) = horizontal {
             [1., 0., 0., 1., g.x - step * 0.5, baseline - step * 0.5]
         } else {
             [0., -1., 1., 0., g.x, baseline]
@@ -997,6 +1026,9 @@ pub(super) fn write(
                 .pair(Name(b"Check"), Str(&check));
             if publication.contents_start != 0 {
                 edition.pair(Name(b"Cover"), page_ids[0]);
+            }
+            if session.options().design.no_rail {
+                edition.pair(Name(b"NoRail"), true);
             }
         }
     })?;

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -14,6 +16,10 @@ import 'templates.dart';
 import 'woodblock.dart';
 
 part 'layout_preview.dart';
+part 'design_controls.dart';
+part 'paper_pairings.dart';
+part 'type_settings.dart';
+part 'type_comparison.dart';
 
 typedef LayoutResult = ({LayoutOptions layout, BookOptions book});
 
@@ -26,6 +32,7 @@ enum LayoutCategory {
   text('文稿处理', '文稿', Icons.subject),
   stops('句读与标记', '句读', Icons.chat_bubble_outline),
   cover('封面与题签', '封面', Icons.book_outlined),
+  volume('卷首与卷尾', '卷首尾', Icons.auto_stories_outlined),
   paper('背景与纸样', '纸样', Icons.layers_outlined);
 
   const LayoutCategory(this.label, this.short, this.icon);
@@ -65,6 +72,11 @@ class _LayoutDetailsState extends State<LayoutDetails> {
   _Source _source = _Source.draft;
   String? _error;
   bool _previewOnly = false;
+  bool _inscription = false;
+  bool _tail = false;
+  bool _zoomRail = false;
+  bool _compareOriginal = false;
+  bool _numbers = false;
   final _activeTab = GlobalKey();
   final _activeNav = GlobalKey();
   BookPage? _original;
@@ -192,10 +204,23 @@ class _LayoutDetailsState extends State<LayoutDetails> {
     final cover = next == LayoutCategory.cover && trial.publication.style.cover;
     if (cover || trial.part == BookPart.cover) {
       trial.view(cover ? BookPart.cover : BookPart.body);
-    } else if (next == LayoutCategory.text || next == LayoutCategory.cover) {
+    } else if (next == LayoutCategory.text ||
+        next == LayoutCategory.cover ||
+        next == LayoutCategory.volume) {
       _selectSource(_Source.draft);
     }
   }
+
+  void _subTab(bool next) {
+    if (_category == LayoutCategory.rail) {
+      setState(() => _inscription = next);
+    } else {
+      setState(() => _tail = next);
+      _showVolume(trial.options);
+    }
+  }
+
+  void _toggleRailZoom() => setState(() => _zoomRail = !_zoomRail);
 
   Future<void> _slip() async {
     final edits = await showDialog<SlipEdits>(
@@ -207,6 +232,18 @@ class _LayoutDetailsState extends State<LayoutDetails> {
     );
     if (!mounted || edits == null) return;
     await trial.setSlip(title: edits.title, author: edits.author);
+  }
+
+  Future<void> _compareTypes() async {
+    final selected = await Navigator.of(context).push<Digits>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) => _TypeComparison(trial, widget.fonts),
+      ),
+    );
+    if (!mounted || selected == null) return;
+    setState(() => _numbers = true);
+    await trial.configure(trial.options.withDigits(selected));
   }
 
   Future<void> _cover(bool enabled) {
@@ -224,7 +261,7 @@ class _LayoutDetailsState extends State<LayoutDetails> {
   }
 
   Future<void> _delete(String name) async {
-    if (await TemplateDialog.delete(context, widget.reader, name) && mounted) {
+    if (await deleteTemplate(context, widget.reader, name) && mounted) {
       setState(() {});
     }
   }
@@ -535,7 +572,7 @@ class _LayoutDetailsState extends State<LayoutDetails> {
           onApply: _busy ? null : trial.applyTemplate,
           imageHeight: compact ? 58 : 76,
         ),
-        if (compact) ...[heading('版框'), _frames(true)],
+        if (compact && o.hasFrame) ...[heading('版框'), _frames(true)],
         Wrap(
           alignment: WrapAlignment.spaceBetween,
           children: [
@@ -637,23 +674,7 @@ class _LayoutDetailsState extends State<LayoutDetails> {
           style: detail,
         ),
         const Divider(),
-        heading('版框样式'),
-        _frames(compact),
-        const Divider(),
-        heading('版口'),
-        Row(
-          spacing: 12,
-          children: [
-            for (final black in [false, true])
-              _sample(
-                black ? '黑口' : '白口',
-                o.blackMouth == black,
-                o.copyWith(blackMouth: black),
-                compact: compact,
-                mouth: true,
-              ),
-          ],
-        ),
+        _borders(compact),
       ],
       LayoutCategory.margins => [
         heading('正文留白'),
@@ -684,24 +705,8 @@ class _LayoutDetailsState extends State<LayoutDetails> {
           style: detail,
         ),
       ],
-      LayoutCategory.rail => [
-        ChoiceRow<bool>(
-          label: '版心',
-          choices: const {false: '完整', true: '半边'},
-          selected: o.halfRail,
-          onChanged: _busy
-              ? null
-              : (v) => trial.configure(o.copyWith(halfRail: v)),
-          touch: compact,
-          minHeight: compact ? 44 : 36,
-        ),
-        _switch(
-          '显示鱼尾',
-          !o.hideFishtails,
-          (v) => trial.configure(o.copyWith(hideFishtails: !v)),
-        ),
-        const Text('半边版心在相邻两面合为一条折口，封面不计正背。', style: detail),
-      ],
+      LayoutCategory.rail => [_railControls(compact)],
+      LayoutCategory.volume => [_volumeControls(compact)],
       LayoutCategory.type => [
         heading('正文字体'),
         FacePicker(reader: trial, fonts: widget.fonts, touch: compact),
@@ -718,6 +723,7 @@ class _LayoutDetailsState extends State<LayoutDetails> {
           trial.publication.supplement,
           trial.setSupplement,
         ),
+        _hierarchy(),
         if (grid) const Text('刻本行格以字号为上限，字面放不下时会自动缩小。', style: detail),
       ],
       LayoutCategory.text => [
@@ -742,23 +748,13 @@ class _LayoutDetailsState extends State<LayoutDetails> {
           ),
       ],
       LayoutCategory.stops => [
-        ChoiceRow<Punctuation>(
-          label: '标点',
-          choices: Punctuation.labels,
-          shortChoices: Punctuation.shortLabels,
-          selected: o.punctuation,
-          onChanged: _busy
-              ? null
-              : (v) => trial.configure(o.copyWith(punctuation: v)),
-          touch: compact,
-          minHeight: compact ? 44 : 36,
+        _TypeTabs(
+          numbers: _numbers,
+          onSelect: (v) => setState(() => _numbers = v),
+          compare: _busy ? null : _compareTypes,
         ),
-        _switch(
-          '篇题波浪线',
-          o.titleWave,
-          (v) => trial.configure(o.copyWith(titleWave: v)),
-        ),
-        const Text('要标专名、写眉批或调行款，请回到预览，点「校对与批注」后选字。', style: detail),
+        ..._typeSettings(compact),
+        const Text('仅调整排印，不改动原文。', style: detail),
       ],
       LayoutCategory.cover => [
         _switch('自动封面', style.cover, _cover),
@@ -782,8 +778,14 @@ class _LayoutDetailsState extends State<LayoutDetails> {
       ],
       LayoutCategory.paper => [
         heading('书页背景'),
-        PaperPicker(reader: trial, touch: true),
-        const Text('目录与正文使用同一张底图。', style: detail),
+        PaperPicker(reader: trial),
+        const Text('点色样仅换纸。目录与正文使用同一张底图。', style: detail),
+        _PaperPairings(
+          selected: _template,
+          fonts: widget.fonts,
+          onPaper: _busy ? null : trial.setPaper,
+          onApply: _busy ? null : trial.applyTemplate,
+        ),
       ],
     };
     return IgnorePointer(
@@ -794,9 +796,29 @@ class _LayoutDetailsState extends State<LayoutDetails> {
         padding: EdgeInsets.all(compact ? 16 : 28),
         children: [
           if (!compact) ...[
-            Text(
-              _category.label,
-              style: const TextStyle(fontSize: 23, fontWeight: FontWeight.w600),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _category.label,
+                    style: const TextStyle(
+                      fontSize: 23,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (_category != LayoutCategory.stops &&
+                    widget.reader.page != null &&
+                    _source == _Source.draft &&
+                    _rendered?.part == BookPart.body)
+                  TextButton.icon(
+                    style: compactButton(),
+                    onPressed: () =>
+                        setState(() => _compareOriginal = !_compareOriginal),
+                    icon: const Icon(Icons.compare, size: 17),
+                    label: Text(_compareOriginal ? '返回试排' : '试排对比'),
+                  ),
+              ],
             ),
             const SizedBox(height: 28),
           ],
@@ -810,6 +832,26 @@ class _LayoutDetailsState extends State<LayoutDetails> {
   }
 
   Widget _preview(bool compact) {
+    if (_compareOriginal &&
+        _category != LayoutCategory.stops &&
+        !compact &&
+        widget.reader.page != null &&
+        _source == _Source.draft &&
+        _rendered?.part == BookPart.body) {
+      return _ProofView(
+        trial: widget.reader,
+        source: _source,
+        fonts: widget.fonts,
+        page: widget.reader.page,
+        compact: false,
+        expanded: false,
+        warnings: const [],
+        error: null,
+        onRetry: () {},
+        onReturn: () {},
+        compare: true,
+      );
+    }
     return _ProofView(
       trial: trial,
       source: _source,
@@ -817,6 +859,7 @@ class _LayoutDetailsState extends State<LayoutDetails> {
       page: _rendered,
       compact: compact,
       expanded: _previewOnly,
+      zoomRail: _category == LayoutCategory.rail && _inscription && _zoomRail,
       warnings: _warnings,
       error: _error,
       onRetry: () => _prepare(_original!),
@@ -825,7 +868,7 @@ class _LayoutDetailsState extends State<LayoutDetails> {
   }
 
   Future<void> _save() async {
-    final name = await TemplateDialog.save(context, widget.reader, _template);
+    final name = await saveTemplate(context, widget.reader, _template);
     if (mounted && name != null) setState(() {});
   }
 

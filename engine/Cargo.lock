@@ -45,6 +45,9 @@ name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "autocfg"
@@ -565,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "moye-bridge"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "base64",
  "crc32fast",
@@ -581,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "moye-cli"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "lopdf",
  "moye-edition",
@@ -595,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "moye-edition"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "base64",
  "lopdf",
@@ -614,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "moye-export"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "base64",
  "chrono",
@@ -641,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "moye-import"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -662,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "moye-layout"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "image",
  "moye-model",
@@ -674,8 +677,9 @@ dependencies = [
 
 [[package]]
 name = "moye-model"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
+ "arrayvec",
  "serde",
 ]
 

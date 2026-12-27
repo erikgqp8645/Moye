@@ -16,8 +16,10 @@ import 'package:moye/src/origin_comparison.dart';
 import 'package:moye/src/reader.dart';
 import 'package:moye/src/scan_draft.dart';
 import 'package:moye/src/sheet.dart';
+import 'package:moye/src/workspace.dart';
 
 import 'native.dart';
+import 'proof_test.dart' show button, open;
 import 'workspace_test.dart' show settleReader;
 
 final _digest = base64Encode(Uint8List(32));
@@ -83,6 +85,7 @@ Future<Reader> _open(
   Future<void> Function(Reader)? prepare,
   Future<Object?> Function(MethodCall, Uint8List)? channel,
   VoidCallback? close,
+  bool workspace = false,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = size;
@@ -112,14 +115,21 @@ Future<Reader> _open(
   expect(reader.failed, isFalse, reason: reader.message);
   await tester.pumpWidget(
     MoyeApp(
-      home: OriginComparison(
-        reader: reader,
-        fonts: fonts,
-        onClose: close ?? () {},
-      ),
+      home: workspace
+          ? Workspace(reader: reader, fonts: fonts)
+          : OriginComparison(
+              reader: reader,
+              fonts: fonts,
+              onClose: close ?? () {},
+            ),
     ),
   );
-  await tester.pump();
+  if (workspace) {
+    await settleReader(tester, reader);
+    await button(tester, reader, '对照');
+  } else {
+    await tester.pump();
+  }
   return reader;
 }
 
@@ -128,15 +138,33 @@ final _paper = find.byWidgetPredicate(
 );
 
 Offset _firstGlyph(WidgetTester tester, Reader reader, int block) {
-  final page = reader.page!;
-  final glyph = page.glyphs.firstWhere(
+  final glyph = reader.page!.glyphs.firstWhere(
     (g) => g.source.block == block && !g.hidden,
   );
+  return _at(tester, reader.page!, glyph);
+}
+
+Offset _at(WidgetTester tester, BookPage page, Glyph glyph) {
   final box = tester.renderObject<RenderBox>(_paper);
   return box.localToGlobal(
     Offset(glyph.x, glyph.y + glyph.advance / 2) *
         (box.size.width / page.width),
   );
+}
+
+Future<void> _words(
+  WidgetTester tester,
+  Reader reader,
+  String first, [
+  String? last,
+]) async {
+  final leaf = reader.page!;
+  Offset at(String text) =>
+      _at(tester, leaf, leaf.glyphs.firstWhere((g) => g.text == text));
+  final gesture = await tester.startGesture(at(first));
+  if (last != null) await gesture.moveTo(at(last));
+  await gesture.up();
+  await settleReader(tester, reader);
 }
 
 Future<void> _select(WidgetTester tester, Reader reader, int block) async {
@@ -148,6 +176,199 @@ Future<void> _select(WidgetTester tester, Reader reader, int block) async {
 }
 
 void main() {
+  testWidgets('工作台原文对照连续变长改字、标线、眉批，重排与撤销均不改左侧基准', (tester) async {
+    const original = '雲橋，映水。元積過橋。';
+    final reader = await open(
+      tester,
+      const Size(1300, 820),
+      manuscript: const Manuscript(title: '校樣', text: '序言\n$original\n次段。'),
+      columns: 2,
+    );
+    Future<void> tap(String label) => button(tester, reader, label);
+    await tap('白文');
+    await tap('对照');
+    await _select(tester, reader, 1);
+    expect(find.textContaining('现第 2 段'), findsOneWidget);
+    expect(find.text('改字'), findsNothing);
+    await tap('校改');
+    await _words(tester, reader, '橋', '水');
+    await tap('改字');
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      '橋，映水',
+    );
+    await tester.enterText(find.byType(TextField), '橋畔，桃花映水');
+    await tap('确认');
+    expect(reader.proofTarget, (block: 1, byte: 3));
+    expect(find.text(original), findsOneWidget);
+    expect(find.text('本段已校改'), findsOneWidget);
+    expect(find.text('完成校改'), findsOneWidget);
+    await _words(tester, reader, '積');
+    await tap('改字');
+    await tester.enterText(find.byType(TextField), '稹');
+    await tap('确认');
+    expect(reader.draft!.text, '序言\n雲橋畔，桃花映水。元稹過橋。\n次段。');
+    await _words(tester, reader, '元', '稹');
+    await tap('专名线');
+    expect(reader.page!.glyphs.where((g) => g.nameLine), hasLength(2));
+    await _words(tester, reader, '元');
+    await tap('眉批');
+    await tester.enterText(find.byType(TextField), '校名');
+    await tap('确认');
+    expect(reader.page!.annotations.glyphs.map((g) => g.text).join(), '校名');
+    await _words(tester, reader, '橋', '畔');
+    await tap('评点');
+    await tap('夹批');
+    await tester.enterText(find.byType(TextField), '補字見景');
+    await tap('确认');
+    expect(reader.page!.annotations.glyphs.map((g) => g.text).join(), '補字見景校名');
+    expect(find.text(original), findsOneWidget);
+    await tester.runAsync(reader.undo);
+    await settleReader(tester, reader);
+    expect(reader.page!.annotations.glyphs.map((g) => g.text).join(), '校名');
+    await tester.tap(find.byTooltip('下一正文页'));
+    await settleReader(tester, reader);
+    expect(find.text('次段。'), findsOneWidget);
+    expect(find.text('完成校改'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await settleReader(tester, reader);
+    expect(reader.page!.index, 0);
+    expect(reader.page!.annotations.glyphs, isEmpty);
+    expect(reader.page!.glyphs.where((g) => g.nameLine), hasLength(2));
+    expect(find.text(original), findsOneWidget);
+    await _words(tester, reader, '稹');
+    await tap('改字');
+    for (final label in ['改字', '完成校改', '校改']) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settleReader(tester, reader);
+      expect(find.text(label), findsOneWidget);
+    }
+    await _select(tester, reader, 0);
+    expect(find.textContaining('现第 1 段'), findsOneWidget);
+    expect(find.text('改字'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('窄窗重排校改保护注号、留出键盘，回看原文与切换模式不带旧选区', (tester) async {
+    const draft = Manuscript(title: '渡口', text: '甲乙[1]丙丁。\n[1]舊注。');
+    final reader = await open(tester, const Size(360, 700), manuscript: draft);
+    Future<void> tap(String label) => button(tester, reader, label);
+    await tap('对照');
+    expect(find.text('校改'), findsNothing);
+    await tap('重排页');
+    await tap('校改');
+    await _words(tester, reader, '乙', '丙');
+    expect(find.textContaining('选区含注号'), findsOneWidget);
+    expect(find.text('改字'), findsNothing);
+    await _words(tester, reader, '甲', '乙');
+    await tap('改字');
+    await tester.enterText(find.byType(TextField), '春水');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
+    await tester.pumpAndSettle();
+    expect(tester.getBottomLeft(find.text('确认')).dy, lessThan(380));
+    await tap('确认');
+    tester.view.resetViewInsets();
+    await settleReader(tester, reader);
+    expect(reader.draft!.text, startsWith('春水[1]丙丁'));
+    expect(find.byTooltip('书稿未保存'), findsOneWidget);
+    await _words(tester, reader, '春');
+    await tap('原文段落');
+    expect(find.text('甲乙[1]丙丁。'), findsOneWidget);
+    expect(find.text('改字'), findsNothing);
+    await tap('重排页');
+    expect(find.text('改字'), findsNothing);
+    await tester.tap(find.byTooltip('撤销'));
+    await settleReader(tester, reader);
+    expect(reader.draft!.text, draft.text);
+    await _words(tester, reader, '丙');
+    await tap('改字');
+    await tester.binding.handlePopRoute();
+    await settleReader(tester, reader);
+    expect(find.text('改字'), findsOneWidget);
+    await tap('版本');
+    expect(find.text('改字'), findsNothing);
+    expect(find.text('完成校改'), findsNothing);
+    expect(find.text('打开本地乙本…'), findsOneWidget);
+    await tap('原文');
+    await tap('重排页');
+    await tap('校改');
+    await _words(tester, reader, '甲');
+    await tap('改字');
+    await tester.runAsync(
+      () => reader.openDraft(const Manuscript(title: '新稿', text: '別本')),
+    );
+    await settleReader(tester, reader);
+    expect(find.byType(OriginComparison), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    expect(reader.draft!.text, '別本');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('工作台书影校改保留固定、放大和原图，恢复联动后按改动段换图', (tester) async {
+    final previews = <int>[];
+    final reader = await _open(
+      tester,
+      _scan(),
+      workspace: true,
+      size: const Size(1340, 860),
+      channel: (call, data) async {
+        switch (call.method) {
+          case 'scanResume':
+            return {'digest': _digest, 'count': 13};
+          case 'scanPreview':
+            previews.add(call.arguments as int);
+            return {'data': data};
+          case 'scanClose':
+            return null;
+          default:
+            fail(call.method);
+        }
+      },
+    );
+    Future<void> tool(String name) async {
+      await tester.tap(find.byTooltip(name));
+      await settleReader(tester, reader);
+    }
+
+    await tool('放大原书影');
+    await tool('关闭联动定位，固定书影');
+    await button(tester, reader, '校改');
+    await _words(tester, reader, '隔');
+    await button(tester, reader, '改字');
+    await tester.enterText(find.byType(TextField), '隔岸');
+    await button(tester, reader, '确认');
+    expect(reader.page!.sourceText, contains('隔岸浦一舟來'));
+    expect(find.text('已固定 · 书影第 4 页'), findsOneWidget);
+    expect(find.text('125%'), findsOneWidget);
+    expect(previews, [3]);
+    await tool('恢复联动定位');
+    expect(find.text('书影第 10 页'), findsOneWidget);
+    expect(previews, [3, 9]);
+    await tool('放大原书影');
+    await tool('放大重排页');
+    await tester.tap(find.byTooltip('切换本页出处'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('书影第 10 页').last);
+    await settleReader(tester, reader);
+    await _words(tester, reader, '隔');
+    await button(tester, reader, '专名线');
+    expect(reader.page!.glyphs.any((g) => g.text == '隔' && g.nameLine), isTrue);
+    expect(find.text('125%'), findsNWidgets(2));
+    expect(previews, [3, 9]);
+    await tool('下一正文页');
+    expect(find.text('书影第 13 页'), findsOneWidget);
+    expect(find.text('完成校改'), findsOneWidget);
+    expect(previews, [3, 9, 12]);
+    await button(tester, reader, '完成校改');
+    expect(find.text('校改'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  }, skip: !Platform.isMacOS);
+
   test('TXT 打开后不重读，删栏、变长校改、换版及书稿重开各守其原文基准', () async {
     final root = await Directory.systemTemp.createTemp('moye-opening-');
     addTearDown(() => root.delete(recursive: true));
