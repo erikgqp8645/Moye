@@ -195,6 +195,7 @@ pub(super) fn letters(
         let advance = unit(s) * size * 1.035;
         let glyph = Glyph {
             text: s.to_owned(),
+            display: None,
             source: SourceRange {
                 block,
                 start,
@@ -212,7 +213,11 @@ pub(super) fn letters(
             vermilion: false,
             hidden: false,
             wave: false,
+            red_wave: false,
+            side_stop: false,
+            figure: Default::default(),
             name_line: false,
+            color: None,
         };
         y += advance;
         glyph
@@ -313,6 +318,7 @@ impl Cover {
             width: 550.0,
             height: 778.0,
             glyphs,
+            flow_ink: Vec::new(),
             plates: Vec::new(),
         }
     }
@@ -329,6 +335,11 @@ pub(super) fn rail_titles(
     for (text, block, y, size, space) in
         [(title, 0, 198., 21.5, 135.), (section, 1, 350., 14., 105.)]
     {
+        if text.is_empty() {
+            continue;
+        }
+        let scale = layout.design.sizes;
+        let size = scale.size(scale.rail, layout.font_size, size).min(36.);
         if !engraved {
             inscription(glyphs, text, block, center, y, size, space);
             continue;

@@ -1,6 +1,6 @@
 use crate::{BookPart, ExportError, Result};
-use moye_model::Glyph;
-use serde::{Deserialize, Serialize};
+pub use moye_model::BodyFace;
+use moye_model::{Glyph, Lane};
 use skera::{subset_font, Plan, SubsetFlags};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
@@ -14,20 +14,11 @@ use unicode_normalization::UnicodeNormalization;
 
 const MAX_FONT: u64 = 128 * 1024 * 1024;
 
-/// The optional body typeface changes Han characters only, not their layout.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BodyFace {
-    #[default]
-    Kai,
-    Ming,
-    Wenkai,
-    Zhuque,
-    Serif,
-    Hei,
+trait Resource {
+    fn resource(self) -> (&'static str, &'static str);
 }
 
-impl BodyFace {
+impl Resource for BodyFace {
     fn resource(self) -> (&'static str, &'static str) {
         match self {
             Self::Kai => ("InkLeaf", "全字齊楷"),
@@ -244,7 +235,9 @@ pub(super) struct Fonts {
     main: Face,
     choice: BodyFace,
     alternate: OptionalFace,
+    gloss: Option<(BodyFace, OptionalFace)>,
     fallback: BTreeSet<char>,
+    gloss_fallback: BTreeSet<char>,
     wood: OptionalFace,
     extension: OptionalFace,
     supplements: Vec<(BodyFace, OptionalFace, BTreeSet<char>)>,
@@ -261,7 +254,9 @@ impl Fonts {
             main: Face::load(dir, BodyFace::Kai.resource().0)?,
             choice,
             alternate: OptionalFace::new(choice.resource().0),
+            gloss: None,
             fallback: BTreeSet::new(),
+            gloss_fallback: BTreeSet::new(),
             wood: OptionalFace::new("InkWood"),
             extension: OptionalFace::new("InkLeafExt"),
             supplements: Vec::new(),
@@ -272,11 +267,19 @@ impl Fonts {
         })
     }
 
+    pub fn set_gloss(&mut self, face: Option<BodyFace>) {
+        self.gloss = face
+            .filter(|f| *f != self.choice)
+            .map(|f| (f, OptionalFace::new(f.resource().0)));
+    }
+
     pub fn enable_supplements(&mut self) {
         use BodyFace::*;
         self.supplements = [Ming, Wenkai, Zhuque, Serif, Hei]
             .into_iter()
-            .filter(|face| *face != self.choice)
+            .filter(|face| {
+                *face != self.choice && self.gloss.as_ref().is_none_or(|(f, _)| f != face)
+            })
             .map(|face| (face, OptionalFace::new(face.resource().0), BTreeSet::new()))
             .collect();
     }
@@ -284,6 +287,7 @@ impl Fonts {
     pub fn used(&self) -> impl Iterator<Item = &Face> {
         std::iter::once(&self.main)
             .chain(&self.alternate.face)
+            .chain(self.gloss.iter().filter_map(|(_, f)| f.face.as_ref()))
             .chain(&self.extension.face)
             .chain(&self.wood.face)
             .chain(
@@ -312,10 +316,22 @@ impl Fonts {
         let (ch, composite) = display_form(&g.text).ok_or(ExportError::Invalid("排版字素为空"))?;
         self.composite |= composite && !g.hidden;
         let blank = ch.is_whitespace();
+        let gloss = part == BookPart::Body && g.lane != Lane::Main && self.gloss.is_some();
+        // Body and gloss faces may supplement each other. Never embed either twice.
+        let (choice, primary, secondary) = if gloss {
+            let (choice, font) = self.gloss.as_mut().unwrap();
+            (*choice, font, Some((self.choice, &mut self.alternate)))
+        } else {
+            (
+                self.choice,
+                &mut self.alternate,
+                self.gloss.as_mut().map(|(f, font)| (*f, font)),
+            )
+        };
         let selected = if g.wood {
             self.wood.get(&self.dir)?
-        } else if self.choice != BodyFace::Kai && part != BookPart::Cover && han(ch) {
-            self.alternate.get(&self.dir)?
+        } else if choice != BodyFace::Kai && part != BookPart::Cover && han(ch) {
+            primary.get(&self.dir)?
         } else {
             None
         };
@@ -336,16 +352,42 @@ impl Fonts {
             }
         };
         let placeholder = !blank && !g.hidden && !face.covers(ch);
-        if placeholder && part != BookPart::Cover && !g.wood && han(ch) {
-            for (_, candidate, used) in &mut self.supplements {
+        if placeholder
+            && part != BookPart::Cover
+            && !g.wood
+            && han(ch)
+            && !self.supplements.is_empty()
+        {
+            let other = if let Some((choice, font)) = secondary.filter(|(f, _)| *f != BodyFace::Kai)
+            {
+                font.get(&self.dir)?
+                    .filter(|face| face.covers(ch))
+                    .map(|face| (choice, face))
+            } else {
+                None
+            };
+            for (kind, candidate, used) in &mut self.supplements {
+                if other
+                    .as_ref()
+                    .is_some_and(|(choice, _)| (*choice as u8) < (*kind as u8))
+                {
+                    break;
+                }
                 if let Some(extra) = candidate.get(&self.dir)?.filter(|f| f.covers(ch)) {
                     used.insert(ch);
                     return Ok((extra, ch, false));
                 }
             }
+            if let Some((_, face)) = other {
+                return Ok((face, ch, false));
+            }
         }
         if fallback && !placeholder {
-            self.fallback.insert(ch);
+            if gloss {
+                self.gloss_fallback.insert(ch);
+            } else {
+                self.fallback.insert(ch);
+            }
         }
         if placeholder && self.missing.insert(ch) && self.examples.len() < 12 {
             self.examples.push(format!("U+{:04X}", ch as u32));
@@ -424,6 +466,17 @@ impl Fonts {
         }
         if self.missing_wood {
             warnings.push("刻本句读字库不可用或缺字，相关符号改用正文字库。".into());
+        }
+        if let Some((choice, face)) = &self.gloss {
+            let (_, title) = choice.resource();
+            if face.pending.is_none() && face.face.is_none() {
+                warnings.push(format!("未找到夹注字体{title}，已改用全字齊楷。"));
+            } else if !self.gloss_fallback.is_empty() {
+                warnings.push(format!(
+                    "夹注字体{title} 缺少 {} 种汉字，已用全字齊楷补排。",
+                    self.gloss_fallback.len()
+                ));
+            }
         }
         for (face, _, used) in &self.supplements {
             if !used.is_empty() {

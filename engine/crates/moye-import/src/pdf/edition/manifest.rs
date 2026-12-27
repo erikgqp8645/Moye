@@ -10,6 +10,7 @@ use super::{
 };
 use flate2::Crc;
 use lopdf::Stream;
+use moye_model::{FRAMELESS_RAIL_LINKS, RAIL_LINKS};
 
 type Point = (usize, u32, u32);
 
@@ -327,24 +328,33 @@ impl Manifest {
         {
             return Err(INVALID);
         }
+        let mut rail = None;
+        let marker = catalog.get(MARKER)?.as_dict()?;
+        let no_rail = marker.has(b"NoRail") && marker.get(b"NoRail")?.as_bool()?;
         for (page, links) in links.iter().enumerate().skip(start) {
-            let [areas @ .., home, back] = links.as_slice() else {
-                return Err(INVALID);
-            };
-            if home.target != start
-                || !(start..self.body).contains(&back.target)
-                || (home.y, home.height, back.y, back.height) != (155., 183., 338., 285.)
-                || (home.x, home.width) != (back.x, back.width)
-            {
-                return Err(INVALID);
-            }
-            if page < self.body {
-                if back.target != start
-                    || areas.iter().any(|l| {
-                        !l.matches_width(usize::from(self.columns))
-                            || !matches!((l.y, l.height), (56., 666. | 530.) | (586., 136.))
-                    })
+            let areas = if no_rail {
+                links.as_slice()
+            } else {
+                let [areas @ .., home, back] = links.as_slice() else {
+                    return Err(INVALID);
+                };
+                let regions = [(home.y, home.height), (back.y, back.height)];
+                if home.target != start
+                    || !(start..self.body).contains(&back.target)
+                    || (page < self.body && back.target != start)
+                    || (regions != RAIL_LINKS && regions != FRAMELESS_RAIL_LINKS)
+                    || rail.replace(regions).is_some_and(|old| old != regions)
+                    || (home.x, home.width) != (back.x, back.width)
                 {
+                    return Err(INVALID);
+                }
+                areas
+            };
+            if page < self.body {
+                if areas.iter().any(|l| {
+                    !l.matches_width(usize::from(self.columns))
+                        || !matches!((l.y, l.height), (56., 666. | 530.) | (586., 136.))
+                }) {
                     return Err(INVALID);
                 }
             } else if areas.iter().any(|l| l.target < self.body) {

@@ -46,15 +46,7 @@ class _Geometry {
     return MatrixUtils.transformRect(transform, rect).shift(sheet.topLeft);
   }
 
-  Rect bounds(BookPage page, Glyph glyph) => placed(
-    page,
-    Rect.fromLTWH(
-      glyph.x - glyph.fontSize / 2,
-      glyph.y,
-      glyph.fontSize,
-      glyph.advance,
-    ),
-  );
+  Rect bounds(BookPage page, Glyph glyph) => placed(page, glyph.hitRect);
 
   _Hit? hit(Offset point) {
     if (!sheet.contains(point)) return null;
@@ -74,6 +66,7 @@ class _Geometry {
           continue;
         }
         if (!bounds(page, glyph).contains(point)) continue;
+        if (glyph.sideStop) return (page: page, index: index);
         if (hit != null) return null;
         hit = (page: page, index: index);
       }
@@ -90,6 +83,7 @@ class ProofSurface extends StatefulWidget {
     required this.leaves,
     required this.transform,
     required this.activate,
+    this.onSelect,
     required this.onPlate,
     required this.child,
   });
@@ -98,6 +92,7 @@ class ProofSurface extends StatefulWidget {
   final List<BookPage> leaves;
   final TransformationController transform;
   final bool Function(BookPage page) activate;
+  final ValueChanged<Source>? onSelect;
   final PlateTap? onPlate;
   final Widget child;
 
@@ -139,6 +134,10 @@ class ProofSurfaceState extends State<ProofSurface> {
     _error = null;
   }
 
+  void clearSelection() {
+    if (_start != null || _error != null) setState(_clear);
+  }
+
   bool escape() {
     if (_editing || _annotating) {
       setState(() {
@@ -169,6 +168,7 @@ class ProofSurfaceState extends State<ProofSurface> {
       _start = _end = hit;
       _error = null;
     });
+    widget.onSelect?.call(hit.page.glyphs[hit.index].source);
   }
 
   void _extend(PointerEvent event, _Geometry geometry, {bool finish = false}) {
@@ -238,11 +238,14 @@ class ProofSurfaceState extends State<ProofSurface> {
     final marked = glyphs.every((g) => g.nameLine);
     final original = page.originalText(span);
     final hiddenStops = glyphs.any((g) => g.hidden);
+    final punctuation = widget.reader.options.punctuation;
     final withStops =
         hiddenStops ||
-        glyphs.length > 1 && glyphs.any((g) => g.wood && g.vermilion);
-    final punctuation = widget.reader.options.punctuation;
-    final printed = glyphs.where((g) => !g.hidden).map((g) => g.text).join();
+        glyphs.length > 1 &&
+            glyphs.any(
+              (g) => g.wood && (g.vermilion || punctuation == Punctuation.ink),
+            );
+    final printed = glyphs.where((g) => !g.hidden).map((g) => g.printed).join();
     final touch = MediaQuery.sizeOf(context).width < 900;
     final style = compactButton(touch: touch);
     void annotate({bool brow = false}) => setState(() {
@@ -502,7 +505,7 @@ class ProofSurfaceState extends State<ProofSurface> {
                   Text(
                     punctuation == Punctuation.plain
                         ? '编辑原稿，确认后仍按白文隐藏标点。'
-                        : '编辑原稿，确认后仍按朱色句读排印。',
+                        : '编辑原稿，确认后仍按${punctuation.label}排印。',
                     style: const TextStyle(fontSize: 12, color: pine),
                   ),
               ],
@@ -532,11 +535,14 @@ class ProofSurfaceState extends State<ProofSurface> {
             widget.transform.value,
           );
           final first = _start, last = _end;
+          final end = first == null || last == null
+              ? 0
+              : first.page.selectionEnd(math.max(first.index, last.index));
           final selection = first == null || last == null
               ? const <Glyph>[]
               : first.page.glyphs.sublist(
                   math.min(first.index, last.index),
-                  math.max(first.index, last.index) + 1,
+                  end + 1,
                 );
           final rects = [
             for (final g in selection)
@@ -546,7 +552,7 @@ class ProofSurfaceState extends State<ProofSurface> {
           final issue = first != null && last != null && _pointer == null
               ? first.page.selectionIssue(
                   math.min(first.index, last.index),
-                  math.max(first.index, last.index),
+                  end,
                   allowHiddenStops: true,
                 )
               : null;

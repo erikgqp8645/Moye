@@ -97,12 +97,16 @@ pub fn preview(
     Ok(EditionPage {
         preview: BookPreview {
             part,
+            frame: None,
+            gloss_face: None,
+            insert: None,
             paper: Default::default(),
             page: original_index.map(|_| Page {
                 index,
                 width: 550.,
                 height: 778.,
                 glyphs: Vec::new(),
+                flow_ink: Vec::new(),
                 plates: Vec::new(),
             }),
             progress: known(end - start),

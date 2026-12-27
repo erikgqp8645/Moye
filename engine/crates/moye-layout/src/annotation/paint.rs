@@ -1,7 +1,8 @@
+use super::compose::glyph;
 use crate::{typography::legal_break, LayoutSession};
 use moye_model::{
-    Annotation, AnnotationKind, AnnotationLayer, AnnotationMark, BlockKind, Glyph, Ink, Lane,
-    MarkShape, Page, SourcePosition,
+    Annotation, AnnotationKind, AnnotationLayer, AnnotationMark, BlockKind, Glyph, Lane, MarkShape,
+    Page, SourcePosition, SourceRange,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -36,12 +37,62 @@ impl LayoutSession {
         })
     }
 
+    fn summaries_on<'a>(
+        &'a self,
+        page: &'a Page,
+        sources: &[SourceRange],
+    ) -> Vec<(&'a Annotation, &'a Glyph)> {
+        let ends = self.summary_ends();
+        let mut summaries = Vec::new();
+        if ends.is_empty() {
+            return summaries;
+        }
+        // The last paragraph's separate column can be on the next leaf.
+        for column in page.flow_ink.chunk_by(|a, b| a.column == b.column) {
+            let g = &column[0];
+            if g.lane == Lane::Main {
+                let start = ends.partition_point(|(at, _)| at.block < g.source.block);
+                for &(_, i) in ends[start..]
+                    .iter()
+                    .take_while(|(at, _)| at.block == g.source.block)
+                {
+                    summaries.push((&self.annotations()[i], g));
+                }
+            }
+        }
+        if let (Some(from), Some(to)) = (sources.first(), sources.last()) {
+            let e = ends.partition_point(|(p, _)| (p.block, p.byte) <= (from.block, from.start));
+            for &(p, i) in &ends[e..] {
+                if (p.block, p.byte) > (to.block, to.end) {
+                    break;
+                }
+                let n = sources.partition_point(|g| (g.block, g.end) < (p.block, p.byte));
+                let g = &page.glyphs[n];
+                if !self
+                    .plan(g.source.block)
+                    .comments
+                    .as_ref()
+                    .is_some_and(|c| c.paragraph.is_some())
+                {
+                    summaries.push((&self.annotations()[i], g));
+                }
+            }
+        }
+        summaries.sort_by_key(|(_, g)| g.column);
+        summaries
+    }
+
     /// Call on one final imposed leaf, before joining the two halves for print.
     pub fn annotation_layer(&self, page: &Page) -> AnnotationLayer {
         let mut layer = AnnotationLayer::default();
+        if !self.annotations_visible() {
+            return layer;
+        }
+        layer.glyphs.clone_from(&page.flow_ink);
         let Some(first) = page
             .glyphs
             .first()
+            .or_else(|| page.flow_ink.first())
             .filter(|_| !self.annotations().is_empty())
         else {
             return layer;
@@ -51,10 +102,25 @@ impl LayoutSession {
             .iter()
             .map(|g| self.source_range(g.source))
             .collect();
-        let from = sources[0];
+        let step = 451.0 / f32::from(self.options.columns);
+        let right = first.x + (f32::from(first.column) + 0.5) * step;
+        let summaries = self.summaries_on(page, &sources);
+        let print_summaries = |layer: &mut AnnotationLayer| {
+            margin(
+                layer,
+                &summaries,
+                right,
+                self.options.bottom_margin,
+                Some(page.height),
+            );
+        };
+        let Some(from) = sources.first() else {
+            print_summaries(&mut layer);
+            return layer;
+        };
         let to = sources.last().unwrap();
         let mut brows = Vec::new();
-        let mut summaries = Vec::new();
+        let mut sides = Vec::new();
         let start = self
             .annotations()
             .partition_point(|a| a.range.block < from.block);
@@ -66,18 +132,32 @@ impl LayoutSession {
             if (r.block, r.end) <= (from.block, from.start) {
                 continue;
             }
-            let n = sources.partition_point(|g| (g.block, g.end) <= (r.block, r.start));
+            let mut n = sources.partition_point(|g| (g.block, g.end) <= (r.block, r.start));
             if sources[n].block != r.block {
                 continue;
             }
+            // A mark on the zero in 10 belongs beside 十 after contraction.
+            // Keep the manuscript range intact and draw the shared slot once.
+            let starts_here = sources[n].start == r.start;
+            while n > 0 && page.glyphs[n].display.as_deref() == Some("") {
+                n -= 1;
+            }
             let shape = match a.kind {
                 AnnotationKind::Brow => {
-                    if sources[n].start == r.start {
+                    if starts_here {
                         brows.push((a, &page.glyphs[n]));
                     }
                     continue;
                 }
-                AnnotationKind::Summary => continue,
+                AnnotationKind::Side => {
+                    if starts_here {
+                        sides.push((a, &page.glyphs[n]));
+                    }
+                    continue;
+                }
+                AnnotationKind::Summary | AnnotationKind::Inline | AnnotationKind::Paragraph => {
+                    continue
+                }
                 AnnotationKind::Circle => MarkShape::Circle,
                 AnnotationKind::Dot => MarkShape::Dot,
                 AnnotationKind::Sideline => MarkShape::Sideline,
@@ -115,26 +195,73 @@ impl LayoutSession {
                 });
             }
         }
-        let ends = self.summary_ends();
-        let e = ends.partition_point(|(p, _)| (p.block, p.byte) <= (from.block, from.start));
-        for &(p, i) in &ends[e..] {
-            if (p.block, p.byte) > (to.block, to.end) {
-                break;
+        for (a, anchor) in sides {
+            let centre = right - (f32::from(anchor.column) + 0.5) * step;
+            if !self.side_ink(&mut layer, page, a, anchor, centre, step) {
+                // A full-width face can leave literally no intercolumn space.
+                // Keep the text legible in the brow rather than overprint it.
+                brows.push((a, anchor));
             }
-            let n = sources.partition_point(|g| (g.block, g.end) < (p.block, p.byte));
-            summaries.push((&self.annotations()[i], &page.glyphs[n]));
         }
-        let right =
-            first.x + (f32::from(first.column) + 0.5) * 451.0 / f32::from(self.options.columns);
+        brows.sort_by_key(|(_, g)| g.column);
         margin(&mut layer, &brows, right, self.options.top_margin, None);
-        margin(
-            &mut layer,
-            &summaries,
-            right,
-            self.options.bottom_margin,
-            Some(page.height),
-        );
+        print_summaries(&mut layer);
         layer
+    }
+
+    fn side_ink(
+        &self,
+        layer: &mut AnnotationLayer,
+        page: &Page,
+        a: &Annotation,
+        anchor: &Glyph,
+        centre: f32,
+        step: f32,
+    ) -> bool {
+        let rows = a.text.graphemes(true).count() as f32;
+        let top = f32::from(self.options.top_margin);
+        let bottom = page.height - f32::from(self.options.bottom_margin);
+        let mut pitch = (self.options.font_size * 0.52).min(16.0);
+        while pitch >= 4.0 {
+            let height = rows * pitch;
+            let y =
+                (anchor.y + (anchor.advance - height).max(0.0) * 0.5).clamp(top, bottom - height);
+            for dir in [1.0, -1.0] {
+                let gap = ((step - pitch) * 0.5 - 0.6).min(anchor.font_size * 0.64 + pitch * 0.5);
+                let x = centre + dir * gap;
+                let hits = |cx: f32, cy: f32, width: f32, h: f32| {
+                    (x - cx).abs() < (pitch + width) * 0.5 && cy < y + height && cy + h > y
+                };
+                if page.glyphs.iter().chain(&layer.glyphs).any(|g| {
+                    !g.hidden
+                        && hits(
+                            g.x,
+                            g.y,
+                            g.font_size * if g.name_line || g.wave { 1.12 } else { 1.0 },
+                            g.advance,
+                        )
+                }) || layer
+                    .marks
+                    .iter()
+                    .any(|m| hits(m.x, m.y - m.ry, 2.4 * m.rx, 2.0 * m.ry))
+                {
+                    continue;
+                }
+                for (i, text) in a.text.graphemes(true).enumerate() {
+                    layer.glyphs.push(glyph(
+                        a,
+                        text,
+                        anchor.column,
+                        x,
+                        y + i as f32 * pitch,
+                        pitch,
+                    ));
+                }
+                return true;
+            }
+            pitch *= 0.9;
+        }
+        false
     }
 }
 
@@ -192,23 +319,14 @@ fn margin(
         let x = (anchor.x + pitch * 0.5).max(left + remaining).min(edge) - pitch * 0.5;
         for (col, run) in runs.into_iter().enumerate() {
             for (row, text) in run.graphemes(true).enumerate() {
-                layer.glyphs.push(Glyph {
-                    text: text.to_owned(),
-                    source: a.range,
-                    column: anchor.column,
-                    x: x - col as f32 * pitch,
-                    y: top + row as f32 * pitch,
-                    advance: pitch,
-                    font_size: pitch * 0.9,
-                    kind: BlockKind::Note,
-                    lane: Lane::Main,
-                    wood: false,
-                    upright: false,
-                    vermilion: a.ink == Ink::Vermilion,
-                    hidden: false,
-                    wave: false,
-                    name_line: false,
-                });
+                layer.glyphs.push(glyph(
+                    a,
+                    text,
+                    anchor.column,
+                    x - col as f32 * pitch,
+                    top + row as f32 * pitch,
+                    pitch,
+                ));
             }
         }
         edge = x + pitch * 0.5 - width;

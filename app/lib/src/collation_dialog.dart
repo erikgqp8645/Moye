@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -63,6 +65,18 @@ Future<void> showNotes(BuildContext context, String notes) {
   );
 }
 
+enum _DraftAction {
+  save('暂存进度'),
+  restore('恢复进度'),
+  clear('清除暂存'),
+  clearAll('清除全部对勘暂存');
+
+  const _DraftAction(this.label);
+  final String label;
+}
+
+enum _Leave { discard, save }
+
 class CollationPanel extends StatefulWidget {
   const CollationPanel(this.reader, this.base, {super.key, this.onClose});
   final Reader reader;
@@ -80,8 +94,11 @@ class CollationPanelState extends State<CollationPanel> {
   bool changed = false;
   String? activity;
   String? error;
+  String? _notice;
   int _request = 0;
-  bool _finishing = false;
+  bool _locked = false;
+  bool _asking = false;
+  bool _hasSnapshot = false;
   bool get _embedded => widget.onClose != null;
 
   @override
@@ -99,11 +116,13 @@ class CollationPanelState extends State<CollationPanel> {
   }
 
   Future<void> _compare([QueueEntry? other]) async {
+    if (_locked || activity != null) return;
     final request = ++_request;
     bool active() => mounted && request == _request;
     setState(() {
       activity = '读取底本…';
       error = null;
+      _notice = null;
     });
     try {
       final reader = widget.reader;
@@ -124,7 +143,8 @@ class CollationPanelState extends State<CollationPanel> {
   }
 
   Future<void> _finish() async {
-    _finishing = true;
+    if (_locked || activity != null) return;
+    _locked = true;
     setState(() {
       activity = '排印校订副本…';
       error = null;
@@ -151,34 +171,168 @@ class CollationPanelState extends State<CollationPanel> {
     } on Exception catch (e) {
       error = '无法排印校订副本：$e';
     } finally {
-      _finishing = false;
+      _locked = false;
       if (mounted) setState(() => activity = null);
     }
   }
 
-  Future<bool> confirmLeave() async {
-    if (_finishing) return false;
-    if (changed) {
-      final discard = await showDialog<bool>(
+  Future<bool> _confirm(String title, String message, String action) async {
+    final operation = activity;
+    setState(() => activity = null);
+    try {
+      final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('放弃本次对勘？'),
-          content: const Text('尚未排印副本，取舍与校记将丢失。'),
+          scrollable: true,
+          title: Text(title),
+          content: Text(message),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),
-              child: const Text('继续对勘'),
+              child: const Text('取消'),
             ),
             TextButton(
               onPressed: () => Navigator.pop(context, true),
-              child: const Text('放弃'),
+              child: Text(action),
             ),
           ],
         ),
       );
-      if (!mounted || discard != true) return false;
+      return confirmed == true;
+    } finally {
+      if (mounted) setState(() => activity = operation);
     }
-    return true;
+  }
+
+  Future<bool> _progress(_DraftAction action) async {
+    if (_locked || activity != null) return false;
+    _locked = true;
+    setState(() {
+      activity = '正在${action.label}…';
+      error = _notice = null;
+    });
+    try {
+      final dir = await CollationDraft.library();
+      if (!mounted) return false;
+      if (action == _DraftAction.clearAll) {
+        if (!await _confirm(
+              '清除全部对勘暂存？',
+              '将删除本机所有底本组合的暂存进度和按语，无法撤回。不影响原稿或已排印的副本。',
+              '全部清除',
+            ) ||
+            !mounted) {
+          return false;
+        }
+        await CollationDraft.clearAll(dir);
+        if (!mounted) return false;
+        _notice = '已清除本机全部对勘暂存。';
+        return true;
+      }
+      final book = result!;
+      final file = CollationDraft.file(dir, book);
+      final exists = await file.exists();
+      if (!mounted) return false;
+      if (action == _DraftAction.save) {
+        if (exists &&
+            !_hasSnapshot &&
+            !await _confirm(
+              '覆盖这组底本的暂存？',
+              '将用当前进度替换原有取舍与按语。也可取消后先恢复进度。',
+              '覆盖暂存',
+            )) {
+          return false;
+        }
+        if (!mounted) return false;
+        await CollationDraft(book, index, append).save(file);
+        if (!mounted) return false;
+        _notice = '已暂存进度';
+      } else if (!exists) {
+        error = '没有匹配的暂存。请核对甲乙顺序、原字、分段和标题层级。';
+        return false;
+      } else if (action == _DraftAction.restore) {
+        final draft = await CollationDraft.read(file);
+        if (!mounted) return false;
+        if (changed &&
+            !await _confirm('恢复暂存进度？', '当前未暂存的取舍、按语和位置将被替换。', '确认恢复')) {
+          return false;
+        }
+        if (!mounted) return false;
+        draft.apply(book);
+        index = draft.index;
+        append = draft.append;
+        _request++;
+        _notice = '已恢复进度';
+      } else {
+        if (!await _confirm(
+              '清除这组底本的暂存？',
+              '只删除本机这组甲乙本的暂存进度和按语，无法撤回。当前对勘不变。',
+              '确认清除',
+            ) ||
+            !mounted) {
+          return false;
+        }
+        await file.delete();
+        if (!mounted) return false;
+        _forgetSnapshot();
+        _notice = '已清除暂存';
+        return true;
+      }
+      _hasSnapshot = true;
+      changed = false;
+      return true;
+    } on FormatException catch (e) {
+      error = action == _DraftAction.restore
+          ? '无法恢复进度：暂存损坏、版本不兼容或与当前甲乙本不符。'
+          : e.message;
+    } on FileSystemException catch (e) {
+      error = '无法${action.label}：${e.osError?.message ?? e.message}';
+    } on Exception catch (e) {
+      error = '无法${action.label}：$e';
+    } finally {
+      if (action == _DraftAction.restore && error != null) _forgetSnapshot();
+      _locked = false;
+      if (mounted) setState(() => activity = null);
+    }
+    return false;
+  }
+
+  void _forgetSnapshot() {
+    if (_hasSnapshot) changed = true;
+    _hasSnapshot = false;
+  }
+
+  Future<bool> confirmLeave() async {
+    if (!mounted || _locked || _asking) return false;
+    if (!changed) return true;
+    _asking = true;
+    try {
+      final choice = await showDialog<_Leave>(
+        context: context,
+        builder: (context) => AlertDialog(
+          scrollable: true,
+          title: const Text('对勘进度尚未暂存'),
+          content: const Text('暂存会将位置、取舍和按语以明文保存在本机，不保存底本。放弃只丢失未暂存的改动。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('继续对勘'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, _Leave.discard),
+              child: const Text('放弃'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, _Leave.save),
+              child: const Text('暂存后退出'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || choice == null) return false;
+      return choice == _Leave.discard || await _progress(_DraftAction.save);
+    } finally {
+      _asking = false;
+    }
   }
 
   void _exit() {
@@ -197,10 +351,21 @@ class CollationPanelState extends State<CollationPanel> {
     if (!await confirmLeave() || !mounted) return;
     setState(() {
       result = null;
-      error = null;
-      changed = append = false;
+      error = _notice = null;
+      _hasSnapshot = changed = append = false;
       index = 0;
     });
+  }
+
+  void _edit(VoidCallback update) {
+    if (_locked) return;
+    update();
+    setState(_markChanged);
+  }
+
+  void _markChanged() {
+    changed = true;
+    error = _notice = null;
   }
 
   Widget _choose() {
@@ -229,6 +394,15 @@ class CollationPanelState extends State<CollationPanel> {
               const Text(
                 '可选 TXT、DOCX、文字 EPUB、文字 PDF 或无保护的 Kindle 文字书。不读取保版成书。',
                 style: detail,
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '续校请按原顺序选回同一组甲乙本，再点「恢复进度」。暂存仅在本机明文保存，不含底本。',
+                style: detail,
+              ),
+              TextButton(
+                onPressed: () => _progress(_DraftAction.clearAll),
+                child: const Text('清除全部对勘暂存…'),
               ),
               if (entries.isNotEmpty)
                 const Padding(
@@ -263,10 +437,7 @@ class CollationPanelState extends State<CollationPanel> {
         side: BorderSide(color: selected ? color : border),
       ),
       child: InkWell(
-        onTap: () => setState(() {
-          changed = true;
-          d.choice = side;
-        }),
+        onTap: () => _edit(() => d.choice = side),
         borderRadius: BorderRadius.circular(10),
         child: Padding(
           padding: const EdgeInsets.all(14),
@@ -339,8 +510,15 @@ class CollationPanelState extends State<CollationPanel> {
     }
     final d = changes[index];
     final pending = changes.where((e) => e.choice == null).length;
+    final status =
+        _notice ??
+        (changed
+            ? '尚未暂存'
+            : _hasSnapshot
+            ? '已暂存进度'
+            : null);
     return ListView(
-      key: ValueKey(index),
+      key: ValueKey((_request, index)),
       children: [
         Row(
           children: [
@@ -354,7 +532,26 @@ class CollationPanelState extends State<CollationPanel> {
           ],
         ),
         Text('$skipped · 〈段〉表示分段，# 表示标题 · 不判断哪本有误', style: detail),
-        const SizedBox(height: 12),
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            for (final action in [
+              _DraftAction.save,
+              _DraftAction.restore,
+              _DraftAction.clear,
+            ])
+              TextButton(
+                onPressed: () => _progress(action),
+                child: Text(action.label),
+              ),
+            Text(
+              status == null ? '本机明文 · 不存底本' : '$status · 本机明文',
+              style: detail.copyWith(
+                color: _hasSnapshot && !changed ? savedColor : muted,
+              ),
+            ),
+          ],
+        ),
         Wrap(
           spacing: 8,
           crossAxisAlignment: WrapCrossAlignment.center,
@@ -365,20 +562,20 @@ class CollationPanelState extends State<CollationPanel> {
             ),
             IconButton(
               tooltip: '上一处',
-              onPressed: index > 0 ? () => setState(() => index--) : null,
+              onPressed: index > 0 ? () => _edit(() => index--) : null,
               icon: const Icon(Icons.chevron_left),
             ),
             IconButton(
               tooltip: '下一处',
               onPressed: index + 1 < changes.length
-                  ? () => setState(() => index++)
+                  ? () => _edit(() => index++)
                   : null,
               icon: const Icon(Icons.chevron_right),
             ),
             TextButton(
               onPressed: pending == 0
                   ? null
-                  : () => setState(() {
+                  : () => _edit(() {
                       final next = changes.indexWhere(
                         (e) => e.choice == null,
                         index + 1,
@@ -416,24 +613,27 @@ class CollationPanelState extends State<CollationPanel> {
         const SizedBox(height: 16),
         TextFormField(
           initialValue: d.note,
-          maxLength: 240,
+          maxLength: CollationDraft.maxNoteLength,
           decoration: const InputDecoration(
             labelText: '校记按语（选填）',
             hintText: '如：据乙本补脱字，甲本此处留白',
           ),
           onChanged: (text) {
+            if (_locked) return;
             d.note = text;
-            if (!changed) setState(() => changed = true);
+            if (!changed || error != null || _notice != null) {
+              setState(_markChanged);
+            }
           },
         ),
         CheckboxListTile(
           value: append,
-          onChanged: (v) => setState(() => append = v!),
+          onChanged: (v) => _edit(() => append = v!),
           contentPadding: EdgeInsets.zero,
           controlAffinity: ListTileControlAffinity.leading,
           title: const Text('在副本末尾排入校记', style: fieldLabel),
           subtitle: const Text(
-            '副本可从“更多操作”查阅、复制校记。不附入正文时，移除或退出前请保存书稿或复制留存。',
+            '副本可从“更多操作 → 书签与批注”查阅、复制校记。不附入正文时，移除或退出前请保存书稿或复制留存。',
             style: detail,
           ),
         ),
@@ -446,8 +646,7 @@ class CollationPanelState extends State<CollationPanel> {
           children: [
             if (pending != 0)
               TextButton(
-                onPressed: () => setState(() {
-                  changed = true;
+                onPressed: () => _edit(() {
                   for (final item in changes) {
                     item.choice ??= Reading.left;
                   }
@@ -486,6 +685,7 @@ class CollationPanelState extends State<CollationPanel> {
           maxLines: 3,
           overflow: TextOverflow.ellipsis,
         ),
+      if (result == null && _notice != null) Text(_notice!, style: detail),
       Expanded(
         child: activity != null
             ? Center(
@@ -496,7 +696,7 @@ class CollationPanelState extends State<CollationPanel> {
                       const CircularProgressIndicator(),
                       const SizedBox(height: 12),
                       Text(activity!),
-                      if (!_finishing)
+                      if (!_locked)
                         TextButton(
                           onPressed: () => setState(() {
                             _request++;

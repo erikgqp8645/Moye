@@ -2,7 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'book.dart';
-import 'panels.dart' show compactButton, pine, seal;
+import 'panels.dart' show ChoiceRow, compactButton, pine, seal;
 import 'reader.dart';
 
 class AnnotationEditor extends StatefulWidget {
@@ -49,7 +49,7 @@ class _AnnotationEditorState extends State<AnnotationEditor> {
       setState(() {
         _items = items;
         final local = items.where(
-          (a) => a.kind != AnnotationKind.summary || a.range == widget.span,
+          (a) => !a.kind.shared || a.range == widget.span,
         );
         _select(
           widget.brow
@@ -160,11 +160,6 @@ class _AnnotationEditorState extends State<AnnotationEditor> {
                 color: _ink == AnnotationInk.vermilion
                     ? seal
                     : const Color(0xff292824),
-              )
-            else if (!touch)
-              Icon(
-                label == '眉批' ? Icons.edit_outlined : Icons.chat_outlined,
-                size: 15,
               ),
             Text(label),
           ],
@@ -200,6 +195,21 @@ class _AnnotationEditorState extends State<AnnotationEditor> {
                 ],
               ),
             ),
+          if (!entering)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 7),
+              child: ChoiceRow<AnnotationKind>(
+                label: '批语',
+                choices: {
+                  for (final kind in AnnotationKind.values)
+                    if (!kind.isMark) kind: kind.label,
+                },
+                selected: _kind,
+                onChanged: (kind) => setState(() => _select(kind)),
+                touch: touch,
+                minHeight: touch ? 40 : 32,
+              ),
+            ),
           Wrap(
             spacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
@@ -219,36 +229,29 @@ class _AnnotationEditorState extends State<AnnotationEditor> {
               ),
               if (!_kind.isMark)
                 Text(
-                  _kind == AnnotationKind.brow
-                      ? '天头 · 限 32 字'
-                      : '篇末地脚 · 限 64 字',
+                  '${_kind.position} · 限 ${_kind.limit} 字',
                   style: const TextStyle(fontSize: 12),
                 ),
             ],
           ),
           if (!entering) ...[
             const SizedBox(height: 7),
-            for (final marks in [true, false])
-              Padding(
-                padding: const EdgeInsets.only(bottom: 7),
-                child: Wrap(
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 6,
-                  runSpacing: 5,
-                  children: [
-                    if (marks) const Text('标记  '),
-                    for (final kind in AnnotationKind.values.where(
-                      (k) => k.isMark == marks,
-                    ))
-                      choice(
-                        kind.label,
-                        _kind == kind,
-                        pine,
-                        () => setState(() => _select(kind)),
-                      ),
-                  ],
-                ),
-              ),
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 6,
+              runSpacing: 5,
+              children: [
+                const Text('标记  '),
+                for (final kind in AnnotationKind.values.where((k) => k.isMark))
+                  choice(
+                    kind.label,
+                    _kind == kind,
+                    pine,
+                    () => setState(() => _select(kind)),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 7),
           ],
           if (!_kind.isMark)
             DefaultTextEditingShortcuts(
@@ -272,19 +275,31 @@ class _AnnotationEditorState extends State<AnnotationEditor> {
                   key: ValueKey(_kind),
                   controller: _input,
                   autofocus: true,
+                  style: TextStyle(
+                    color: _ink == AnnotationInk.vermilion
+                        ? seal
+                        : const Color(0xff262421),
+                  ),
                   textInputAction: TextInputAction.done,
                   onEditingComplete: () {},
                   onSubmitted: (_) => _apply(),
                   decoration: InputDecoration(
                     isDense: true,
                     hintText: '写${_kind.label}',
+                    suffix: ValueListenableBuilder(
+                      valueListenable: _input,
+                      builder: (_, value, _) => Text(
+                        '${value.text.characters.length} 字',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
                   ),
                 ),
               ),
             ),
           if (existing != null &&
               existing.range != widget.span &&
-              _kind != AnnotationKind.summary)
+              !_kind.shared)
             const Text('将修改整条已有评点', style: TextStyle(fontSize: 12)),
           if (widget.page.annotationsVisible == false)
             const Text('评点已隐藏，显示后才会印出', style: TextStyle(fontSize: 12)),

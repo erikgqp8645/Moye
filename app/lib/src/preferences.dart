@@ -9,6 +9,17 @@ import 'book.dart';
 import 'files.dart' show macDocuments;
 import 'templates.dart';
 
+enum PreviewPages { auto, single, double }
+
+enum PreviewBinding { butterfly, thread }
+
+typedef PreviewSettings = ({PreviewPages pages, PreviewBinding binding});
+
+const defaultPreview = (
+  pages: PreviewPages.auto,
+  binding: PreviewBinding.butterfly,
+);
+
 // Only reusable settings cross launches. Neither a book's slip edits nor a
 // path granted for this run belongs in the preferences file.
 class Preferences {
@@ -17,12 +28,14 @@ class Preferences {
     this.style = defaultStyle,
     this.format = BookFormat.pdf,
     this.templates = const {},
+    this.preview = defaultPreview,
   });
 
   final LayoutOptions layout;
   final BookStyle style;
   final BookFormat format;
   final Map<String, BodyTemplate> templates;
+  final PreviewSettings preview;
 
   static Future<File> location() async {
     final root = await getApplicationSupportDirectory();
@@ -69,6 +82,8 @@ class Preferences {
     final saved = {
       ...defaults.toJson(),
       'paper': BodyPaper.none.name,
+      'preview_pages': defaultPreview.pages.name,
+      'preview_binding': defaultPreview.binding.name,
       ...data,
       'layout': {...base, ...layout},
     };
@@ -84,6 +99,7 @@ class Preferences {
         'top_margin': final int top,
         'bottom_margin': final int bottom,
         'grid_rows': final int rows,
+        'frameless': final bool frameless,
         'black_mouth': final bool blackMouth,
         'side_double': final bool sideDouble,
         'single_frame': final bool single,
@@ -96,6 +112,8 @@ class Preferences {
       'face': final String faceName,
       'paper': final String paperName,
       'format': final String format,
+      'preview_pages': final String pageMode,
+      'preview_binding': final String bindingMode,
     }) {
       final color = CoverScheme.values.asNameMap()[scheme];
       final paper = switch (paperName) {
@@ -110,11 +128,15 @@ class Preferences {
         _ => BodyFace.values.asNameMap()[faceName],
       };
       final output = BookFormat.values.asNameMap()[format];
+      final pages = PreviewPages.values.asNameMap()[pageMode];
+      final binding = PreviewBinding.values.asNameMap()[bindingMode];
       final stops = Punctuation.values.asNameMap()[punctuation];
       if (color != null &&
           paper != null &&
           face != null &&
           output != null &&
+          pages != null &&
+          binding != null &&
           (rgb == null || rgb >= 0 && rgb <= 0xffffff) &&
           columns >= 1 &&
           columns <= 16 &&
@@ -140,11 +162,14 @@ class Preferences {
             topMargin: top,
             bottomMargin: bottom,
             gridRows: rows,
+            frameless: frameless,
+            design: PrintDesign.fromJson(layout['design']),
             blackMouth: blackMouth,
             sideDouble: sideDouble,
             singleFrame: single,
             hideFishtails: hideFish,
             titleWave: titleWave,
+            typesetting: Typesetting.fromJson({...base, ...layout}),
           ),
           style: (
             cover: cover,
@@ -154,6 +179,7 @@ class Preferences {
             paper: paper,
           ),
           format: output,
+          preview: (pages: pages, binding: binding),
           templates: templates,
         );
       }
@@ -165,6 +191,10 @@ class Preferences {
     'layout': layout.toJson(),
     ...style.toJson(),
     'format': format.name,
+    if (preview.pages != defaultPreview.pages)
+      'preview_pages': preview.pages.name,
+    if (preview.binding != defaultPreview.binding)
+      'preview_binding': preview.binding.name,
     if (templates.isNotEmpty)
       'templates': templates.map(
         (name, template) => MapEntry(name, template.toJson()),

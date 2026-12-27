@@ -12,6 +12,8 @@ class _ProofView extends StatefulWidget {
     required this.error,
     required this.onRetry,
     required this.onReturn,
+    this.zoomRail = false,
+    this.compare = false,
   });
 
   final Reader trial;
@@ -24,6 +26,8 @@ class _ProofView extends StatefulWidget {
   final String? error;
   final VoidCallback onRetry;
   final VoidCallback onReturn;
+  final bool zoomRail;
+  final bool compare;
 
   @override
   State<_ProofView> createState() => _ProofViewState();
@@ -35,9 +39,33 @@ class _ProofViewState extends State<_ProofView> {
   double get _zoom => _transform.value.getMaxScaleOnAxis();
 
   @override
+  void initState() {
+    super.initState();
+    if (widget.zoomRail) _focusRail();
+  }
+
+  void _focusRail() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.zoomRail) return;
+      final size = _viewport.currentContext?.size;
+      if (size == null) return;
+      final x = widget.trial.options.halfRail
+          ? (widget.page?.verso == true ? size.width : 0.0)
+          : size.width * 49.75 / 550;
+      _zoomTo(2.5, Offset(x, size.height / 2));
+    });
+  }
+
+  @override
   void didUpdateWidget(_ProofView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.source != oldWidget.source ||
+    if (widget.zoomRail &&
+        (oldWidget.page != widget.page || !oldWidget.zoomRail)) {
+      _focusRail();
+    }
+    if (widget.zoomRail != oldWidget.zoomRail ||
+        widget.compare != oldWidget.compare ||
+        widget.source != oldWidget.source ||
         widget.expanded != oldWidget.expanded ||
         widget.compact != oldWidget.compact ||
         widget.page?.part != oldWidget.page?.part) {
@@ -62,7 +90,7 @@ class _ProofViewState extends State<_ProofView> {
       children: [
         Expanded(
           child: Text(
-            '实时预览',
+            widget.compare ? '打开时的正文版式' : '实时预览',
             style: fieldLabel.copyWith(fontSize: 16),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -133,7 +161,7 @@ class _ProofViewState extends State<_ProofView> {
               fit: BoxFit.scaleDown,
               child: Text(
                 widget.source == _Source.grid
-                    ? gridProofCount(page, trial.options)
+                    ? _gridProofCount(page, trial.options)
                     : '《${example.title}》含注示例',
                 style: detail,
               ),
@@ -144,7 +172,17 @@ class _ProofViewState extends State<_ProofView> {
             onPressed: trial.busy ? null : widget.onReturn,
             child: const Text('返回当前稿'),
           ),
-        ] else if (page.part == BookPart.body) ...[
+        ] else if (widget.compare)
+          Text('原稿第 ${page.index + 1} 页', style: detail)
+        else if (page.part == BookPart.body) ...[
+          if (page.insert case final label?)
+            Flexible(
+              child: Text(
+                label,
+                style: detail,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
           IconButton(
             tooltip: '上一张样页',
             onPressed: trial.busy || page.index == 0
@@ -245,6 +283,18 @@ class _ProofViewState extends State<_ProofView> {
       ),
     );
   }
+}
+
+String _gridProofCount(BookPage page, LayoutOptions options) {
+  final counts = <int, int>{};
+  for (final g in page.glyphs) {
+    if (!g.hidden) counts[g.column] = (counts[g.column] ?? 0) + 1;
+  }
+  if (counts.length != options.columns ||
+      counts.values.any((n) => n != options.gridRows)) {
+    return '校样未排满，请核对行格';
+  }
+  return '实排半叶 ${counts.length} 行 · 每行 ${counts.values.first} 字';
 }
 
 // Enlarge just the rules and fold for comparison; a scaled-down page makes

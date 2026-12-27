@@ -229,9 +229,13 @@ impl LayoutSession {
     }
 
     pub fn has_leaf_breaks(&self) -> bool {
-        self.starts_in_print
-            .iter()
-            .any(|&(_, r)| r == StartRule::Leaf)
+        (!self.contents
+            && self.options.design.new_leaf
+            && self.options.design.colophon != moye_model::Colophon::None)
+            || self
+                .starts_in_print
+                .iter()
+                .any(|&(_, r)| r == StartRule::Leaf)
     }
 
     /// Includes the frontier after measured pages. A repeated start represents
@@ -241,6 +245,12 @@ impl LayoutSession {
     }
 
     pub fn starts_leaf(&self, index: usize) -> bool {
+        if let Some(insert) = self.insert(index) {
+            if insert.separate() {
+                return self.options.design.new_leaf
+                    && matches!(insert, crate::Insert::Colophon | crate::Insert::Padding);
+            }
+        }
         (index == 0 || !self.standalone_plate(index - 1))
             && self
                 .page_start(index)

@@ -30,11 +30,12 @@ pub(super) fn xml(s: &str) -> Result<Cow<'_, str>> {
 
 fn ornaments(out: &mut impl Write, frame: &Frame) -> Result<()> {
     write!(out, r##"<g stroke="#262626">"##)?;
-    for &((x, y), (u, v), width) in &frame.rules {
-        write!(
-            out,
-            r#"<path d="M{x} {y} L{u} {v}" stroke-width="{width}"/>"#
-        )?;
+    for &((x, y), (u, v), width, color) in &frame.rules {
+        write!(out, r#"<path d="M{x} {y} L{u} {v}" stroke-width="{width}""#)?;
+        if color != 0x262626 {
+            write!(out, r##" stroke="#{color:06x}""##)?;
+        }
+        write!(out, "/>")?;
     }
     write!(out, "</g>")?;
     for fish in &frame.fish {
@@ -43,6 +44,17 @@ fn ornaments(out: &mut impl Write, frame: &Frame) -> Result<()> {
             write!(out, "{x},{y} ")?;
         }
         write!(out, "\"/>")?;
+    }
+    for &(x, y, w, h, stroke, color) in &frame.boxes {
+        write!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}""#)?;
+        if stroke == 0. {
+            write!(out, r##" fill="#{color:06x}"/>"##)?;
+        } else {
+            write!(
+                out,
+                r##" fill="none" stroke="#{color:06x}" stroke-width="{stroke}"/>"##
+            )?;
+        }
     }
     Ok(())
 }
@@ -212,7 +224,8 @@ pub(super) fn svg_page(
         if g.wave && !g.hidden {
             write!(
                 out,
-                r##"<path fill="none" stroke="#696969" stroke-width="{}" d=""##,
+                r##"<path fill="none" stroke="#{}" stroke-width="{}" d=""##,
+                if g.red_wave { "b83224" } else { "696969" },
                 0.021 * size
             )?;
             for [(x, y), (a, b), (c, d), (e, f)] in wave(g) {
@@ -241,7 +254,7 @@ pub(super) fn svg_page(
         if base_only {
             let mut path = SvgPen::with_precision(2);
             fonts.outline(g, sheet.part, &mut path)?;
-            let color = if g.vermilion { 0xb83224 } else { ink };
+            let color = g.color.unwrap_or(if g.vermilion { 0xb83224 } else { ink });
             write!(
                 out,
                 r##"<path aria-hidden="true" fill="#{color:06x}" transform="translate({x} {y}) rotate({angle}) scale(1 -1)" d="{path}"/>"##
@@ -266,7 +279,9 @@ pub(super) fn svg_page(
         if letter.font != family {
             write!(out, r#" font-family="{}""#, letter.font)?;
         }
-        if g.vermilion {
+        if let Some(color) = g.color {
+            write!(out, r##" fill="#{color:06x}""##)?;
+        } else if g.vermilion {
             write!(out, r##" fill="#b83224""##)?;
         } else if letter.font == "InkWood" {
             write!(out, r##" fill="#696969""##)?;

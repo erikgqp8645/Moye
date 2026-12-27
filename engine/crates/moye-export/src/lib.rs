@@ -49,6 +49,7 @@ mod epub;
 mod fonts;
 mod html;
 mod image;
+mod inscriptions;
 mod pdf;
 
 // The prepared InkLeaf bracket cell is 730/1024 em with a centred baseline.
@@ -237,6 +238,7 @@ fn export(
         control.written(0, publication.total_pages())?;
         let face = options.map_or(BodyFace::default(), |o| o.face);
         let mut fonts = Fonts::new(fonts_dir, face)?;
+        fonts.set_gloss(publication.session.options().design.sizes.gloss_face);
         if options.is_some_and(|o| o.supplement) {
             fonts.enable_supplements();
         }
@@ -389,7 +391,9 @@ impl<'a> Publication<'a> {
                     view.verso = layout.half_rail && index % 2 == 1;
                     view
                 };
-                let Some(page) = view.page else { break };
+                let Some(mut page) = view.page else { break };
+                let annotations = annotation::layer(self.session, part, &page);
+                expand_display(&mut page);
                 self.control.check()?;
                 // Only body glyphs have source addresses in this session.
                 // Use their final positions after any folded-rail translation.
@@ -410,8 +414,25 @@ impl<'a> Publication<'a> {
                     (Vec::new(), Vec::new(), Vec::new())
                 };
                 endpoints += notes.len();
-                let frame = (part != BookPart::Cover)
-                    .then(|| drawing::frame(&page, layout, view.verso, part));
+                let frame = (part != BookPart::Cover).then(|| {
+                    view.frame.take().unwrap_or_else(|| {
+                        let mut frame = drawing::frame(&page, layout, view.verso, part);
+                        frame.ear(layout, view.verso, part, &mut view.decorations);
+                        if part == BookPart::Body && self.session.insert(index).is_some() {
+                            inscriptions::matter(
+                                self.session,
+                                index,
+                                &automatic_slip(self.session.document()).title,
+                                layout,
+                                view.verso,
+                                0.,
+                                &mut frame,
+                                &mut view.decorations,
+                            );
+                        }
+                        frame
+                    })
+                });
                 if self.plan.is_none() {
                     view.decorations.extend(plate_captions(&page));
                     let has_next = view.progress.total_pages != Some(index + 1);
@@ -431,7 +452,7 @@ impl<'a> Publication<'a> {
                         index: count,
                         part,
                         paper: view.paper,
-                        annotations: annotation::layer(self.session, part, &page),
+                        annotations,
                         page,
                         frame,
                         cover: view.cover,
@@ -481,6 +502,31 @@ impl<'a> Publication<'a> {
         }
         Ok(count)
     }
+}
+
+// Layout and the editing bridge keep one slot per source grapheme. Expand
+// only for the writers, before recording indices into the final glyph list.
+fn expand_display(page: &mut Page) {
+    if !page.glyphs.iter().any(|g| g.display.is_some()) {
+        return;
+    }
+    let mut printed = Vec::with_capacity(page.glyphs.len());
+    for mut g in std::mem::take(&mut page.glyphs) {
+        if let Some(display) = g.display.take() {
+            if display.is_empty() {
+                continue;
+            }
+            g.advance /= display.chars().count() as f32;
+            for c in display.chars() {
+                g.text = c.to_string();
+                printed.push(g.clone());
+                g.y += g.advance;
+            }
+        } else {
+            printed.push(g);
+        }
+    }
+    page.glyphs = printed;
 }
 
 fn title(session: &LayoutSession) -> &str {

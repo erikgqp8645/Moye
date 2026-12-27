@@ -9,9 +9,51 @@ import 'package:moye/src/workbench.dart';
 import 'package:moye/src/workspace.dart';
 
 import 'proof_test.dart' show at, button, open;
-import 'workspace_test.dart' show settleReader;
+import 'workspace_test.dart' show openGroup, openPageActions, settleReader;
 
 void main() {
+  testWidgets('紧凑横屏和全屏可以打开书页操作，大字面板能返回和取消', (tester) async {
+    final reader = await open(
+      tester,
+      const Size(720, 320),
+      manuscript: example,
+    );
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    await settleReader(tester, reader);
+    final page = reader.page;
+    await openPageActions(tester);
+    expect(find.text('复制本页排印文字'), findsOneWidget);
+    expect(find.text('删除本页'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await openGroup(tester, '导出与打印');
+    expect(find.byType(SubmenuButton), findsNothing);
+    expect(find.text('生成与导出'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('设置与帮助'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('全屏阅读'));
+    await settleReader(tester, reader);
+    tester.view.physicalSize = const Size(320, 640);
+    await settleReader(tester, reader);
+    await openGroup(tester, '文稿管理');
+    expect(find.text('用示例新建'), findsNothing);
+    expect(find.text('保存书稿…'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭菜单'));
+    await tester.pumpAndSettle();
+    await openPageActions(tester);
+    expect(find.text('选列删除'), findsOneWidget);
+    await tester.tapAt(const Offset(5, 6));
+    await tester.pumpAndSettle();
+    expect(reader.page, same(page));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
   testWidgets('窄屏封面和全屏都能开始校对，键盘上方可写眉批', (tester) async {
     final reader = await open(
       tester,
@@ -151,6 +193,7 @@ void main() {
       expect(find.byTooltip('跳转页码').hitTestable(), findsOneWidget);
       await tester.tap(find.byTooltip('转换队列'));
       await tester.pumpAndSettle();
+      expect(find.text('添加文件夹').hitTestable(), findsOneWidget);
       final generate = find.text('生成与导出');
       await tester.ensureVisible(generate);
       await tester.pumpAndSettle();

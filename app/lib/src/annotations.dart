@@ -4,13 +4,18 @@ enum AnnotationKind {
   circle('圈'),
   dot('点'),
   sideline('旁线'),
-  brow('眉批', 32),
-  summary('总评', 64);
+  side('旁批', 4, '锚字栏间'),
+  inline('夹批', 32, '双行小字'),
+  brow('眉批', 32, '天头'),
+  paragraph('段批', 32, '段后低两格'),
+  summary('总评', 64, '篇末地脚');
 
-  const AnnotationKind(this.label, [this.limit = 0]);
+  const AnnotationKind(this.label, [this.limit = 0, this.position = '']);
   final String label;
   final int limit;
+  final String position;
   bool get isMark => limit == 0;
+  bool get shared => this == paragraph || this == summary;
 }
 
 enum AnnotationInk { vermilion, black }

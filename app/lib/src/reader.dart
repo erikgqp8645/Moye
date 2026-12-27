@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:math' show Random, max;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -15,6 +18,10 @@ import 'page_image.dart';
 import 'preferences.dart';
 import 'scan_draft.dart';
 import 'templates.dart';
+import 'text_search.dart';
+
+part 'reading.dart';
+part 'recovery.dart';
 
 typedef _Undo = ({Manuscript draft, int page});
 typedef _SampleQuery = ({BookPage page, int? current, int ready});
@@ -29,12 +36,19 @@ typedef OutlinePreview = ({BookPage page, Progress progress});
 typedef PageAddress = ({BookPart part, int index});
 
 class ReadingSpread {
-  const ReadingSpread._(this.right, this.left, this.contents, this.body);
+  const ReadingSpread._(
+    this.right,
+    this.left,
+    this.contents,
+    this.body,
+    this.preview,
+  );
 
   final BookPage right;
   final BookPage? left;
   final Progress contents;
   final Progress body;
+  final PreviewSettings preview;
 
   BookPage? partner(BookPage page) => page == right
       ? left
@@ -106,6 +120,7 @@ class QueueEntry {
   Progress _progress;
   BookPage? _page;
   Source? _anchor;
+  _Reading? _reading;
   Source? _noteTarget;
   Source? _proofTarget;
   List<SourceSpan>? _suspectColumns;
@@ -136,6 +151,7 @@ class QueueEntry {
   List<String> get warnings => {
     ...book?.warnings ?? _importWarnings,
     ?_outlineFailure,
+    ?_reading?.warning,
     ...?_output?.result.warnings,
   }.toList();
   bool get canRestore => book?.canRestore == true;
@@ -170,6 +186,16 @@ class QueueEntry {
   Future<OpenBook> _openFile(Engine engine) =>
       withFileAccess([?_bookmark], () => engine.openFile(path!, _options));
 
+  Future<void> _writeManuscript(Engine engine, String path) =>
+      engine.saveManuscript(
+        book!.session,
+        path,
+        publication,
+        draft: draft,
+        suspectColumns: _suspectColumns,
+        collationNotes: _collationNotes,
+      );
+
   void _invalidateOutput() {
     _previous = lastSaved;
     _output = null;
@@ -195,7 +221,9 @@ class QueueEntry {
 }
 
 class Reader extends ChangeNotifier {
-  Reader(this._engine) : _preview = false;
+  Reader(this._engine) : _preview = false {
+    addListener(_rememberReading);
+  }
   Reader._preview(this._engine) : _preview = true;
 
   final bool _preview;
@@ -214,6 +242,7 @@ class Reader extends ChangeNotifier {
   bool _rememberOutput = false;
   Future<void>? _changingOutput;
   File? _preferencesFile;
+  _Recovery? _recovery;
   Preferences _defaults = const Preferences();
   Future<void> _saving = Future.value();
   QueueEntry? _running;
@@ -244,6 +273,7 @@ class Reader extends ChangeNotifier {
   String get outputLabel =>
       outputDirectory?.path ?? (rememberOutput ? '请重选保存文件夹' : '生成时选择');
   BookFormat get format => _defaults.format;
+  PreviewSettings get preview => _defaults.preview;
   QueueEntry? get running => _running;
   bool get scanning => _scanning;
   bool get exporting => _exportDone != null;
@@ -288,7 +318,8 @@ class Reader extends ChangeNotifier {
   Source? get noteTarget => _active?._noteTarget;
   Source? get proofTarget => _active?._proofTarget;
   bool get hasPlatesOrOrigins => book?.hasIllustrations == true;
-  int? get originBlock => _active?._anchor?.block;
+  Source? get originAnchor => _active?._anchor;
+  int? get originBlock => originAnchor?.block;
   List<SourceSpan>? get suspectColumns => _active?._suspectColumns;
   String? get collationNotes => _active?._collationNotes;
   SamplePage? get sample => part == BookPart.body ? _active?._sample : null;
@@ -396,6 +427,10 @@ class Reader extends ChangeNotifier {
     }
     if (_closed) return;
     await resetToExample();
+    if (!_closed && !_preview && _preferencesFile != null) {
+      _recovery = _Recovery(this, _preferencesFile!);
+      await _recovery!.load();
+    }
     if (!_closed && (warning != null || outputWarning != null)) {
       if (outputWarning != null) _prependFailure(outputWarning);
       if (warning != null) _appendNotice(warning);
@@ -407,12 +442,14 @@ class Reader extends ChangeNotifier {
     LayoutOptions? layout,
     BookStyle? style,
     BookFormat? format,
+    PreviewSettings? preview,
     Map<String, BodyTemplate>? templates,
   }) {
     final snapshot = _defaults = Preferences(
       layout: layout ?? _defaults.layout,
       style: style ?? _defaults.style,
       format: format ?? _defaults.format,
+      preview: preview ?? _defaults.preview,
       templates: templates ?? _defaults.templates,
     );
     final file = _preferencesFile;
@@ -446,6 +483,12 @@ class Reader extends ChangeNotifier {
     ];
   }
 
+  void _localNotice(String text) {
+    if (_closed) return;
+    _appendNotice(text);
+    notifyListeners();
+  }
+
   void dismissMessage() {
     _message = const [];
     notifyListeners();
@@ -456,7 +499,7 @@ class Reader extends ChangeNotifier {
   String _errorText(String label, Exception error) => switch (error) {
     MoyeError(code: 'hidden_source') =>
       book?.reading?.canonOnly == true
-          ? '${error.message}，请先从“更多操作”切回“经注疏合读”。'
+          ? '${error.message}，请先从“校勘工具”切回“经注疏合读”。'
           : '${error.message}，请关闭“移除版权页”后再跳转。',
     MoyeError(code: 'invalid_source') => '原文位置无效或已过期，请重新定位。${error.message}',
     MoyeError() => error.message,
@@ -493,12 +536,14 @@ class Reader extends ChangeNotifier {
         }
         _exclusive = false;
         activity = null;
+        _recovery?.idle();
         notifyListeners();
       }
     }
   }
 
   void _activate(QueueEntry entry) {
+    if (_active != entry) _recovery?.leaving(_active);
     _active = entry;
     entry
       .._sample = null
@@ -555,6 +600,8 @@ class Reader extends ChangeNotifier {
           .._book = next
           .._markSaved()
           .._error = null;
+        await _openReading(entry, revision);
+        if (!_current(revision)) return;
         if (activate) _activate(entry);
       } finally {
         if (!_closed && entry.book == null) await _engine.close(next.session);
@@ -577,6 +624,7 @@ class Reader extends ChangeNotifier {
   );
 
   Future<void> _closeEntry(QueueEntry entry) async {
+    await _recovery?.forget(entry);
     if (entry.book case final book?) await _engine.close(book.session);
   }
 
@@ -621,6 +669,10 @@ class Reader extends ChangeNotifier {
   });
 
   Future<void> openFile([String? path]) => _run('打开文档', (revision) async {
+    if (path == null && _recovery != null) {
+      await _recovery!.flush(force: true);
+      if (!_current(revision)) return;
+    }
     if (!mobile) {
       return _enqueue(revision, path == null ? await pickDocuments() : [path]);
     }
@@ -637,18 +689,25 @@ class Reader extends ChangeNotifier {
           throw const MoyeError('queue', '请先打开文稿。');
         }
         if (entry.isEdition) throw _readOnly;
+        // A system picker or share sheet can suspend the app before returning.
+        if ((mobile || directory == null) && _recovery != null) {
+          await _recovery!.flush(force: true);
+          if (!_current(revision)) return;
+        }
+        File? readingCopy;
+        String? readingWarning;
         final receipt = await saveManuscriptFile(
           title: opened.title,
           directory: directory,
           shareOrigin: origin,
-          write: (path) => _engine.saveManuscript(
-            opened.session,
-            path,
-            entry.publication,
-            draft: entry.draft,
-            suspectColumns: entry._suspectColumns,
-            collationNotes: entry._collationNotes,
-          ),
+          write: (path) async {
+            await entry._writeManuscript(_engine, path);
+            try {
+              readingCopy = await _readingFile(path);
+            } on FileSystemException catch (error) {
+              readingWarning = _errorText('识别书稿副本', error);
+            }
+          },
         );
         if (!_current(revision)) return;
         if (receipt == null) {
@@ -658,6 +717,12 @@ class Reader extends ChangeNotifier {
         } else {
           entry._markSaved();
           _report(receipt.status, MessageKind.saved);
+          await _recovery?.forget(entry);
+          if (readingWarning != null) {
+            _appendNotice('副本未记住阅读位置与夹签：$readingWarning');
+          } else if (readingCopy case final copy?) {
+            await _copyReading(entry, copy);
+          }
         }
       }, exclusive: true);
 
@@ -777,6 +842,30 @@ class Reader extends ChangeNotifier {
   Future<BookPage> previewCover(BookStyle style) =>
       _cover(book!, publication.withStyle(style));
 
+  Future<Map<Digits, BookPage>> numberProofs({Manuscript? sample}) async {
+    final layout = sample == null ? options : _sampleLayout(options);
+    final style = publication;
+    final anchor = sample == null ? page?.firstDigit ?? originAnchor : null;
+    final copy = sample == null
+        ? await _engine.openPreview(book!.session)
+        : await _engine.open(sample, layout);
+    final pages = <Digits, BookPage>{};
+    try {
+      for (final mode in Digits.values) {
+        await _engine.configure(copy.session, layout.withDigits(mode));
+        final index = anchor == null
+            ? 0
+            : (await _engine.locateRetained(copy.session, anchor)).index;
+        final result = await _engine.page(copy.session, index, book: style);
+        pages[mode] =
+            result.page ?? (throw const MoyeError('page', '试排正文页不存在。'));
+      }
+      return pages;
+    } finally {
+      await _engine.close(copy.session);
+    }
+  }
+
   Future<Reader> previewLayout() async {
     final entry = _active!;
     final opened = await _engine.openPreview(entry.book!.session);
@@ -827,6 +916,15 @@ class Reader extends ChangeNotifier {
     focus: part == BookPart.cover && !book.style.cover ? BookPart.body : null,
   );
 
+  LayoutOptions _sampleLayout(LayoutOptions layout) => layout.copyWith(
+    design: layout.design
+        .set(DesignKey.opener, Opener.none)
+        .set(DesignKey.ending, Ending.none)
+        .set(DesignKey.colophon, Colophon.none)
+        .set(DesignKey.credit, '')
+        .set(DesignKey.seal, ''),
+  );
+
   Future<BookPage> previewTemplate(
     BodyTemplate template, {
     bool fullGrid = false,
@@ -838,7 +936,7 @@ class Reader extends ChangeNotifier {
     );
     final sample = await _engine.open(
       fullGrid ? gridExample : example,
-      template.applyTo(options),
+      _sampleLayout(template.applyTo(options)),
     );
     try {
       final result = await _engine.page(sample.session, 0, book: book);
@@ -846,6 +944,16 @@ class Reader extends ChangeNotifier {
     } finally {
       if (!_closed) await _engine.close(sample.session);
     }
+  }
+
+  void setPreview({PreviewPages? pages, PreviewBinding? binding}) {
+    final next = (
+      pages: pages ?? preview.pages,
+      binding: binding ?? preview.binding,
+    );
+    if (_closed || next == preview) return;
+    _remember(preview: next);
+    notifyListeners();
   }
 
   // Measuring a printed index with deferred targets never paginates the
@@ -856,14 +964,18 @@ class Reader extends ChangeNotifier {
     if (busy ||
         _closed ||
         opened == null ||
+        preview.pages == PreviewPages.single ||
         current == null ||
         current.part == BookPart.cover) {
       return null;
     }
     final revision = _revision;
     final style = publication;
+    final settings = preview;
+    final thread = settings.binding == PreviewBinding.thread;
     bool valid() =>
         _current(revision) &&
+        preview == settings &&
         book == opened &&
         current == visiblePage &&
         style == publication;
@@ -872,13 +984,17 @@ class Reader extends ChangeNotifier {
         ? outlinePreview?.progress ?? (ready: 0, total: null)
         : (ready: original.contentsPages, total: original.contentsPages);
     var body = progress;
+    // Thread binding leaves the first recto alone. The cover never counts.
+    if (thread && current.part == BookPart.contents && current.index == 0) {
+      return ReadingSpread._(current, null, contents, body, settings);
+    }
     BookPage? measured;
     // The index length matters only at the boundary or when verso isn't
     // supplied (full rails). Original PDFs have their own physical ordinals.
     if (current.part == BookPart.body &&
         (!options.halfRail ||
             current.index == 0 ||
-            current.index == 1 && current.verso)) {
+            current.index == 1 && current.verso != thread)) {
       while (contents.total == null) {
         final probe = await _readPage(
           opened,
@@ -895,12 +1011,13 @@ class Reader extends ChangeNotifier {
         measured = probe.page;
       }
     }
-    final onLeft = switch (current.original) {
+    final verso = switch (current.original) {
       final page? => (page.index - (original!.hadCover ? 1 : 0)).isOdd,
       _ when options.halfRail => current.verso,
       _ when current.part == BookPart.contents => current.index.isOdd,
       _ => (contents.total! + current.index).isOdd,
     };
+    final onLeft = verso != thread;
     var part = current.part;
     var index = current.index + (onLeft ? -1 : 1);
     if (index < 0) {
@@ -931,13 +1048,18 @@ class Reader extends ChangeNotifier {
       onLeft ? current : other,
       contents,
       body,
+      settings,
     );
   }
 
   // Only an explicit interaction moves the reading anchor to the other leaf.
   bool activateLeaf(ReadingSpread spread, BookPage leaf) {
     final current = visiblePage;
-    if (_closed || busy || current == null || spread.partner(current) != leaf) {
+    if (_closed ||
+        busy ||
+        spread.preview != preview ||
+        current == null ||
+        spread.partner(current) != leaf) {
       return false;
     }
     final entry = _active!;
@@ -1067,6 +1189,7 @@ class Reader extends ChangeNotifier {
     Future<OpenBook> opening,
     Manuscript? manuscript, {
     String? path,
+    RecoveryDraft? recovered,
     bool asExample = false,
     bool replace = false,
     LayoutOptions? layout,
@@ -1103,9 +1226,17 @@ class Reader extends ChangeNotifier {
       await _refresh(revision, entry, next, entry.publication);
       if (!_current(revision)) return;
       entry._markSaved();
-      if (manuscript != null && !asExample) {
+      if ((manuscript != null || recovered != null) && !asExample) {
         entry._savedOpening = false;
         entry._unsavedText = true;
+      }
+      if (!asExample) {
+        await _openReading(
+          entry,
+          revision,
+          replacing: replace ? selected : null,
+        );
+        if (!_current(revision)) return;
       }
       final retired = <QueueEntry>[];
       if (showingExample && _active != null) retired.add(_active!);
@@ -1113,6 +1244,7 @@ class Reader extends ChangeNotifier {
         retired.addAll(_queue);
         _queue.clear();
       } else if (replace && selected != null) {
+        _recovery?.replaced(selected!, entry);
         entry._previous = selected!.lastSaved;
         retired.add(selected!);
         _queue[_queue.indexOf(selected!)] = entry;
@@ -1120,6 +1252,12 @@ class Reader extends ChangeNotifier {
         _queue.add(entry);
       }
       _activate(entry);
+      if (recovered != null) {
+        _recovery!.pending.remove(recovered);
+        _recovery!.attached[entry] = recovered;
+      } else if (entry.unsaved) {
+        _recovery?.changed(entry);
+      }
       adopted = true;
       for (final old in retired) {
         await _closeEntry(old);
@@ -1138,9 +1276,11 @@ class Reader extends ChangeNotifier {
     bool inkOnly = false,
     bool readingOnly = false,
     bool focusPlate = false,
+    _ReadingChange? readingChange,
   }) async {
     final next = await editing;
     if (!_current(revision)) return;
+    if (!inkOnly) _active!._reading?.change = readingChange;
     var index = returnTo ?? page?.index ?? 0;
     final previous = draft;
     // Rust has committed the edit in place. Never reuse the old page's ranges.
@@ -1169,6 +1309,7 @@ class Reader extends ChangeNotifier {
       .._outline = null
       .._part = BookPart.body
       .._outlineAnchor = null;
+    _recovery?.changed(_active!);
     // Publish the invalidation before the next page read can yield a frame.
     notifyListeners();
     if (at != null) {
@@ -1195,10 +1336,8 @@ class Reader extends ChangeNotifier {
     }
   }
 
-  // Only the editable text buffer needs a mirror of the cut. Read the original
-  // endpoint leaves, never the intervening pages or the reflowed document.
-  Future<Manuscript> _cutDraft(
-    Manuscript manuscript,
+  // The editor and personal bookmarks need only the two endpoint leaves.
+  Future<List<SourceSpan>> _cutSpans(
     BookPage visible,
     ColumnRange? columns,
     PageRanges? pages,
@@ -1221,7 +1360,6 @@ class Reader extends ChangeNotifier {
       end: (block: last.source.block, byte: last.endByte),
     );
 
-    final preserve = book!.reading?.hiddenBlocks ?? const <int>{};
     if (columns != null) {
       Future<Iterable<Glyph>> glyphs(BodyColumn point) async {
         final page = await leaf(point.index);
@@ -1234,7 +1372,7 @@ class Reader extends ChangeNotifier {
 
       final first = (await glyphs(columns.start)).first;
       final last = (await glyphs(columns.end)).last;
-      return manuscript.without([span(first, last)], preserve: preserve);
+      return [span(first, last)];
     }
     final spans = <SourceSpan>[];
     for (final range
@@ -1257,7 +1395,7 @@ class Reader extends ChangeNotifier {
       final last = (await leaf(end)).glyphs.last;
       spans.add(span(first, last));
     }
-    return manuscript.without(spans, preserve: preserve);
+    return spans;
   }
 
   Future<void> remove(int? column) => _remove(column: column);
@@ -1276,16 +1414,21 @@ class Reader extends ChangeNotifier {
     }
     final id = book!.session;
     Manuscript? updated;
-    if (draft case final manuscript?) {
+    _ReadingChange? change;
+    if (draft != null || _active!._reading != null) {
       final point = column == null
           ? null
           : (index: previous.index, column: column);
-      updated = await _cutDraft(
-        manuscript,
+      final spans = await _cutSpans(
         previous,
         point == null ? columns : ColumnRange(point, point),
         pages,
       );
+      updated = await draft?.without(
+        spans,
+        preserve: book!.reading?.hiddenBlocks ?? const <int>{},
+      );
+      change = await _readingChange(spans);
       if (!_current(revision)) return;
     }
     return _edit(
@@ -1296,6 +1439,7 @@ class Reader extends ChangeNotifier {
           ? _engine.removePages(id, pages)
           : _engine.remove(id, previous.index, column: column),
       updated: updated,
+      readingChange: change,
     );
   }, exclusive: true);
 
@@ -1317,6 +1461,7 @@ class Reader extends ChangeNotifier {
             : patch.range.start,
         focusPlate: plate,
         inkOnly: text == null,
+        readingChange: _active!._reading?.change?.previous,
       );
     }
     final previous = _active!._undo;
@@ -1325,6 +1470,7 @@ class Reader extends ChangeNotifier {
       _engine.undo(book!.session),
       updated: previous?.draft,
       returnTo: previous?.page,
+      readingChange: _active!._reading?.change?.previous,
     );
   }, exclusive: true);
 
@@ -1363,6 +1509,25 @@ class Reader extends ChangeNotifier {
     entry._part = next;
     notifyListeners();
   }
+
+  Future<void> previewVolume(
+    LayoutOptions next, {
+    required bool tail,
+    bool plaque = false,
+  }) => _run('试排卷首与卷尾', (revision) async {
+    if (!_preview || edition != null) throw _readOnly;
+    await _apply(revision, _active!, next, publication, focus: BookPart.body);
+    if (!_current(revision)) return;
+    final index = await _engine.volumeSample(
+      book!.session,
+      page!.index,
+      tail: tail,
+      plaque: plaque,
+    );
+    if (!_current(revision)) return;
+    final result = await _readPage(book!, publication, BookPart.body, index);
+    if (_current(revision)) _active!._showBody(result);
+  }, exclusive: true);
 
   Future<void> goTo(int index) => _run(edition == null ? '正在排印' : '读取原页', (
     revision,
@@ -1565,6 +1730,72 @@ class Reader extends ChangeNotifier {
 
   Future<void> locateProof(Source source) => _locate(source, proof: true);
 
+  void _checkSearch(OpenBook opened) {
+    if (opened.edition != null) throw _readOnly;
+    if (_closed || busy || selected == null || book != opened) {
+      throw staleSearch;
+    }
+  }
+
+  Future<ProofBatch> proofread(OpenBook opened, {Source? from}) async {
+    _checkSearch(opened);
+    final batch = await _engine.proofread(opened.session, from);
+    _checkSearch(opened);
+    return batch;
+  }
+
+  Future<SearchMatch> locateSuspect(OpenBook opened, ProofSuspect suspect) =>
+      _locateHit(opened, suspect.hit, proofreading: true);
+
+  Future<SearchMatch?> findText(
+    OpenBook opened,
+    String query, {
+    Source? from,
+    bool backwards = false,
+    bool scripts = false,
+    bool variants = false,
+  }) async {
+    _checkSearch(opened);
+    final hit = await _engine.findText(
+      opened.session,
+      query,
+      from: from,
+      backwards: backwards,
+      scripts: scripts,
+      variants: variants,
+    );
+    _checkSearch(opened);
+    if (hit == null) return null;
+    return _locateHit(opened, hit);
+  }
+
+  Future<SearchMatch> _locateHit(
+    OpenBook opened,
+    TextHit hit, {
+    bool proofreading = false,
+  }) async {
+    _checkSearch(opened);
+    await locateProof(hit.range.start);
+    _checkSearch(opened);
+    if (failed) throw MoyeError('locate', message!);
+    final leaf = page;
+    if (leaf == null || proofTarget != hit.range.start) throw staleSearch;
+    final match = await SearchMatch.check(
+      opened,
+      leaf,
+      hit,
+      (i) => proofPage(opened, i),
+      proofreading: proofreading,
+    );
+    _checkSearch(opened);
+    if (visiblePage != leaf) throw staleSearch;
+    if (match.highlight != proofTarget) {
+      _active!._proofTarget = match.highlight;
+      notifyListeners();
+    }
+    return match;
+  }
+
   Future<void> _locate(
     Source source, {
     bool note = false,
@@ -1615,6 +1846,43 @@ class Reader extends ChangeNotifier {
     );
   }
 
+  Future<AnnotationBatch> annotationList(
+    OpenBook opened,
+    int offset,
+    int limit,
+  ) {
+    if (opened.edition != null) throw _readOnly;
+    if (book != opened) throw const MoyeError('stale', '文稿已变更，请重新查看批注。');
+    return _engine.annotationList(opened.session, offset, limit);
+  }
+
+  Future<void> locateAnnotation(
+    OpenBook opened,
+    SourceSpan range,
+  ) => _run('定位评点', (revision) async {
+    if (opened.edition != null) throw _readOnly;
+    if (book != opened) throw const MoyeError('stale', '文稿已变更，请重新查看批注。');
+    final index = await _engine.locate(opened.session, range.start);
+    if (!_current(revision)) return;
+    final result = await _engine.page(opened.session, index, book: publication);
+    if (!_current(revision)) return;
+    bool visible(Glyph g) =>
+        g.source.block == range.start.block &&
+        g.source.byte >= range.start.byte &&
+        g.endByte <= range.end.byte &&
+        !g.hidden &&
+        (g.advance > 0 || g.contracted) &&
+        g.text.trim().isNotEmpty;
+    final leaf = result.page;
+    final indexOnPage = leaf?.glyphs.indexWhere(visible) ?? -1;
+    if (leaf == null || indexOnPage < 0) {
+      throw const MoyeError('hidden_glyph', '当前版式下看不到评点原字，请恢复原样句读或调整排版后再定位。');
+    }
+    _active!
+      .._showBody(result, leaf.glyphs[indexOnPage].source)
+      .._proofTarget = leaf.glyphs[leaf.selectionStart(indexOnPage)].source;
+  }, exclusive: true);
+
   Future<void> annotate(
     BookPage leaf,
     BookAnnotation item, {
@@ -1649,15 +1917,39 @@ class Reader extends ChangeNotifier {
         }
         final id = book!.session;
         final entry = _active!;
-        await _engine.showAnnotations(id, visible);
+        final progress = await _engine.showAnnotations(id, visible);
         if (!_current(revision)) return;
         try {
-          final fresh = await _engine.page(id, leaf.index, book: publication);
+          // Inline and paragraph ink invalidate the page frontier. A former
+          // last page can disappear; keep the manuscript location instead.
+          final anchor = entry._anchor;
+          if (progress.ready == 0 && anchor != null) {
+            final target = await _engine.locateRetained(
+              id,
+              anchor,
+              plate: leaf.standalonePlate,
+            );
+            if (!_current(revision)) return;
+            await _refresh(
+              revision,
+              entry,
+              book!,
+              publication,
+              part: BookPart.body,
+              index: target.index,
+              at: target.source,
+              contentsAnchor: entry._outlineAnchor,
+            );
+          } else {
+            final fresh = await _engine.page(id, leaf.index, book: publication);
+            if (!_current(revision)) return;
+            entry._page =
+                fresh.page ?? (throw const MoyeError('page', '无法重新读取当前页。'));
+            entry._progress = fresh.progress;
+          }
           if (!_current(revision)) return;
-          entry._page =
-              fresh.page ?? (throw const MoyeError('page', '无法重新读取当前页。'));
-          entry._progress = fresh.progress;
           entry._invalidateOutput();
+          _recovery?.changed(entry);
         } on MoyeError {
           if (_current(revision)) {
             await _engine.showAnnotations(id, leaf.annotationsVisible!);
@@ -1668,6 +1960,21 @@ class Reader extends ChangeNotifier {
 
   Future<void> replace(BookPage leaf, SourceSpan range, String text) =>
       _correct(leaf, range, replacement: text);
+
+  Future<void> replaceMatch(SearchMatch match, String text) {
+    if (busy || _closed || match.book != book || match.page != visiblePage) {
+      throw staleSearch;
+    }
+    if (match.issue case final issue?) {
+      throw MoyeError('protected_match', issue);
+    }
+    return _correct(
+      match.page,
+      match.hit.range,
+      replacement: text,
+      matchedText: match.hit.text,
+    );
+  }
 
   Future<void> setPlate(
     BookPage leaf,
@@ -1759,6 +2066,7 @@ class Reader extends ChangeNotifier {
     BookPage? leaf,
     SourceSpan range, {
     String? replacement,
+    String? matchedText,
     bool? mark,
     FlowChoice? flow,
   }) => _run(
@@ -1772,10 +2080,13 @@ class Reader extends ChangeNotifier {
       if (leaf == null || leaf != page || part != BookPart.body) {
         throw const MoyeError('stale_selection', '书页已变，请重新选字。');
       }
-      final expected = leaf.originalText(range);
+      final expected = matchedText ?? leaf.originalText(range);
       final updated = replacement == null
           ? draft
           : await draft?.replace(range, replacement);
+      final change = replacement == null
+          ? null
+          : await _readingChange([range], replacement: replacement);
       if (!_current(revision)) return;
       final id = book!.session;
       await _edit(
@@ -1788,6 +2099,7 @@ class Reader extends ChangeNotifier {
         at: range.start,
         updated: updated,
         inkOnly: replacement == null,
+        readingChange: change,
       );
     },
     exclusive: true,
@@ -1918,7 +2230,7 @@ class Reader extends ChangeNotifier {
     Source? at,
     BookPart? focus,
   }) async {
-    final reflow = !mapEquals(entry._options.toJson(), layout.toJson());
+    final reflow = !layout.matches(entry._options);
     if (entry.isEdition &&
         (reflow ||
             book.style.face != entry.publication.style.face ||
@@ -2002,8 +2314,9 @@ class Reader extends ChangeNotifier {
         .._options = layout
         .._publication = book
         .._unsavedStyle =
-            !mapEquals(entry._savedLayout?.toJson(), layout.toJson()) ||
+            !layout.matches(entry._savedLayout) ||
             !mapEquals(entry._savedPublication?.toJson(), book.toJson());
+      _recovery?.changed(entry);
     }
   }
 
@@ -2290,7 +2603,7 @@ class Reader extends ChangeNotifier {
           work,
           faces: publication.supplement
               ? BodyFace.values
-              : [publication.style.face],
+              : [publication.style.face, ?options.design.glossFace],
         );
         final paper = binding.paper.name.toUpperCase();
         final path = await newOutputPath(
@@ -2436,6 +2749,7 @@ class Reader extends ChangeNotifier {
   Future<void> _duringExport(Future<void> Function() write) async {
     final done = _exportDone = Completer<void>();
     try {
+      if (_recovery != null) await _recovery!.flush(force: true);
       await write();
     } finally {
       _batchSize = 0;
@@ -2465,14 +2779,29 @@ class Reader extends ChangeNotifier {
     Directory? work;
     try {
       work = await Directory.systemTemp.createTemp('moye-');
-      await fonts.writeTo(
-        work,
-        faces: jobs.any((e) => e.publication.supplement || e._pendingManuscript)
-            ? BodyFace.values
-            : jobs
-                  .where((e) => !e.isEdition)
-                  .map((e) => e.publication.style.face),
-      );
+      // Only live edition snapshots can reuse every leaf without drawing text.
+      // A batch-only path may have changed since its previous export.
+      if (jobs.any(
+        (e) =>
+            e.book?.edition == null ||
+            e.publication.style.cover ||
+            e.publication.supplement,
+      )) {
+        await fonts.writeTo(
+          work,
+          faces:
+              jobs.any((e) => e.publication.supplement || e._pendingManuscript)
+              ? BodyFace.values
+              : jobs
+                    .where((e) => e.book?.edition == null)
+                    .expand(
+                      (e) => [
+                        e.publication.style.face,
+                        ?e._options.design.glossFace,
+                      ],
+                    ),
+        );
+      }
       if (!_current(revision)) return;
       if (!_stop && !mobile) {
         for (final entry in jobs) {
@@ -2559,6 +2888,7 @@ class Reader extends ChangeNotifier {
       stop();
       await _exportDone!.future;
     }
+    if (_recovery != null) await _recovery!.flush(force: true);
     await Future.wait([_engine.shutdown(), _saving, ?_changingOutput]);
   }
 

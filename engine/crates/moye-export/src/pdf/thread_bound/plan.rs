@@ -34,7 +34,16 @@ fn pages(session: &mut LayoutSession, control: &ExportControl) -> Result<usize> 
     let block = session.document().blocks.len() - 1;
     let text = &session.document().blocks[block].text;
     let byte = text.char_indices().next_back().unwrap().0;
-    Ok(session.locate_with(SourcePosition { block, byte }, || control.check())? + 1)
+    session.locate_with(SourcePosition { block, byte }, || control.check())?;
+    // The last source word can be followed by a paragraph comment, then
+    // one or more unaddressable end leaves. Only the frontier knows the end.
+    while session.progress().total_pages.is_none() {
+        control.check()?;
+        session
+            .page(session.progress().ready_pages)
+            .ok_or(ExportError::Invalid("卷尾页缺失"))?;
+    }
+    Ok(session.progress().ready_pages)
 }
 
 impl Plan {
@@ -57,6 +66,7 @@ impl Plan {
             for i in start..end {
                 let leaf = manual && session.starts_leaf(i);
                 if leaf
+                    && !matches!(session.insert(i), Some(moye_layout::Insert::Colophon))
                     && !session.standalone_plate(i)
                     && session.page_start(i) == session.page_start(i + 1)
                 {
@@ -79,7 +89,13 @@ impl Plan {
             // mistake same-level chapters or numbered works for new volumes.
             let volume =
                 entry.level == 1 && volume_heading(&session.document().blocks[entry.block].text);
-            add_faces(session, &mut plan.starts, at + 1, volume);
+            if volume && session.options().design.opener != moye_model::Opener::None {
+                let opening = session.volume_first_page(at);
+                add_faces(session, &mut plan.starts, opening + 1, true);
+                add_faces(session, &mut plan.starts, at + 1, false);
+            } else {
+                add_faces(session, &mut plan.starts, at + 1, volume);
+            }
             if volume {
                 plan.volumes.push(plan.entries.len());
             }

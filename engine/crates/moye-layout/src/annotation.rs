@@ -1,4 +1,5 @@
 //! Editable ink is indexed by the manuscript, never by a rendered page.
+pub(super) mod compose;
 mod paint;
 #[cfg(test)]
 mod tests;
@@ -15,11 +16,16 @@ pub(super) struct Annotations {
     hidden: bool,
 }
 
+const LAYERS: usize = 6;
+
 fn slot(kind: AnnotationKind) -> usize {
     match kind {
         AnnotationKind::Circle | AnnotationKind::Dot | AnnotationKind::Sideline => 0,
         AnnotationKind::Brow => 1,
         AnnotationKind::Summary => 2,
+        AnnotationKind::Side => 3,
+        AnnotationKind::Inline => 4,
+        AnnotationKind::Paragraph => 5,
     }
 }
 
@@ -32,7 +38,8 @@ fn validate(a: &Annotation, blocks: &[Block]) -> Result<(), LayoutError> {
     let text = &blocks.get(block).ok_or(LayoutError::InvalidSource)?.text;
     let selected = text.get(start..end).ok_or(LayoutError::InvalidSource)?;
     let max = match a.kind {
-        AnnotationKind::Brow => 32,
+        AnnotationKind::Side => 4,
+        AnnotationKind::Inline | AnnotationKind::Brow | AnnotationKind::Paragraph => 32,
         AnnotationKind::Summary => 64,
         _ => 0,
     };
@@ -60,6 +67,11 @@ pub(super) struct Change {
 impl Change {
     pub fn revert(self, layout: &mut LayoutSession) {
         let annotations = &mut layout.annotations;
+        let kind = self
+            .old
+            .as_ref()
+            .unwrap_or_else(|| &annotations.items[self.index])
+            .kind;
         if self.inserted {
             annotations.items.remove(self.index);
         }
@@ -67,10 +79,32 @@ impl Change {
             annotations.items.insert(self.index, old);
         }
         annotations.ends.take();
+        if flows(kind) {
+            layout.reset_ink(Some(self.range.block));
+        }
     }
 }
 
+fn flows(kind: AnnotationKind) -> bool {
+    matches!(kind, AnnotationKind::Inline | AnnotationKind::Paragraph)
+}
+
 impl LayoutSession {
+    fn reset_ink(&mut self, original: Option<usize>) {
+        self.reset_pagination();
+        if let Some(block) = original {
+            if let Ok(at) = self.printed_position(SourcePosition { block, byte: 0 }, false) {
+                if let Some(context) = self.blocks.get_mut(at.block) {
+                    context.plan.take();
+                }
+            }
+        } else {
+            for block in &mut self.blocks {
+                block.plan.take();
+            }
+        }
+    }
+
     pub fn annotations(&self) -> &[Annotation] {
         &self.annotations.items
     }
@@ -81,14 +115,28 @@ impl LayoutSession {
             return Err(LayoutError::InvalidAnnotation);
         }
         items.sort_by_key(key);
-        let mut ends = [(0, 0); 3];
+        let mut ends = [(0, 0); LAYERS];
         for a in &items {
             validate(a, &self.source_document().blocks)?;
             let end = &mut ends[slot(a.kind)];
             if *end > (a.range.block, a.range.start) {
                 return Err(LayoutError::AnnotationConflict);
             }
-            *end = (a.range.block, a.range.end);
+            *end = (
+                a.range.block,
+                if a.kind == AnnotationKind::Paragraph {
+                    usize::MAX
+                } else {
+                    a.range.end
+                },
+            );
+        }
+        if items
+            .iter()
+            .chain(self.annotations())
+            .any(|a| flows(a.kind))
+        {
+            self.reset_ink(None);
         }
         self.annotations.items = items;
         self.annotations.ends.take();
@@ -100,6 +148,9 @@ impl LayoutSession {
     }
 
     pub fn show_annotations(&mut self, show: bool) {
+        if self.annotations_visible() != show && self.annotations().iter().any(|a| flows(a.kind)) {
+            self.reset_ink(None);
+        }
         self.annotations.hidden = !show;
     }
 
@@ -114,6 +165,11 @@ impl LayoutSession {
     fn matching(&self, range: SourceRange, layer: usize) -> Option<usize> {
         let items = self.annotations();
         let start = items.partition_point(|a| a.range.block < range.block);
+        if layer == slot(AnnotationKind::Paragraph) {
+            return (start..items.len())
+                .take_while(|&i| items[i].range.block == range.block)
+                .find(|&i| items[i].kind == AnnotationKind::Paragraph);
+        }
         let hit = (start..items.len())
             .take_while(|&i| {
                 (items[i].range.block, items[i].range.start) < (range.block, range.end)
@@ -138,7 +194,7 @@ impl LayoutSession {
         expected: &str,
     ) -> Result<Vec<Annotation>, LayoutError> {
         self.check_selection(range, expected)?;
-        Ok((0..3)
+        Ok((0..LAYERS)
             .filter_map(|layer| self.matching(range, layer))
             .map(|i| self.annotations()[i].clone())
             .collect())
@@ -156,8 +212,10 @@ impl LayoutSession {
         let found = self.matching(range, layer);
         if let Some(i) = found {
             let old = &self.annotations()[i];
-            if item.kind != AnnotationKind::Summary
-                && (old.range.start > range.start || old.range.end < range.end)
+            if !matches!(
+                item.kind,
+                AnnotationKind::Summary | AnnotationKind::Paragraph
+            ) && (old.range.start > range.start || old.range.end < range.end)
             {
                 return Err(LayoutError::AnnotationConflict);
             }
@@ -170,6 +228,9 @@ impl LayoutSession {
         }
         if !remove {
             validate(&item, &self.source_document().blocks)?;
+        }
+        if flows(item.kind) {
+            self.reset_ink(Some(item.range.block));
         }
         let items = &mut self.annotations.items;
         if items.is_empty() {

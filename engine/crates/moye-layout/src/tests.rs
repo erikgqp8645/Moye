@@ -34,6 +34,331 @@ fn near(a: f32, b: f32) {
 }
 
 #[test]
+fn type_scale_reflows_titles_and_glosses_without_changing_the_source() {
+    use moye_model::{Design, TypeScale};
+    let blocks = vec![
+        Block::heading(1, "卷一"),
+        Block::heading(2, "春日"),
+        Block::paragraph("李白"),
+        Block::paragraph("春風臨水岸，夏雨滿山川。孤舟隨浪去，夜月照人還。"),
+        Block::paragraph("觀花【雙行小注】。"),
+        Block::heading(2, "長題".repeat(70)),
+        Block::paragraph("尾聲"),
+    ];
+    let mut book = edition(
+        blocks.clone(),
+        LayoutOptions {
+            font_size: 24.,
+            columns: 15,
+            design: Design {
+                sizes: TypeScale {
+                    volume: 140,
+                    chapter: 120,
+                    byline: 75,
+                    gloss: 50,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let pages = book.pages().collect::<Vec<_>>();
+    let glyphs = || pages.iter().flat_map(|p| &p.glyphs);
+    assert_eq!(
+        text(glyphs()),
+        blocks.iter().map(|b| b.text.as_str()).collect::<String>()
+    );
+    for (block, size) in [(0, 451. / 15.), (1, 28.8), (2, 18.)] {
+        near(
+            glyphs()
+                .find(|g| g.source.block == block)
+                .unwrap()
+                .font_size,
+            size,
+        );
+    }
+    near(
+        glyphs().find(|g| g.lane != Lane::Main).unwrap().font_size,
+        12.,
+    );
+    for page in &pages {
+        for g in &page.glyphs {
+            assert!(g.y + g.advance <= 713.01 && g.font_size <= 451. / 15. + 0.001);
+            assert_eq!(
+                book.locate(SourcePosition {
+                    block: g.source.block,
+                    byte: g.source.start
+                })
+                .unwrap(),
+                page.index
+            );
+        }
+    }
+}
+
+#[test]
+fn volume_furniture_reserves_real_faces_but_never_enters_the_manuscript() {
+    use moye_model::{Colophon, Design, Ending, Opener};
+    let blocks = vec![
+        Block::heading(1, "卷一"),
+        Block::paragraph("甲"),
+        Block::heading(1, "卷二"),
+        Block::paragraph("乙"),
+    ];
+    for columns in [1, 9] {
+        let mut book = edition(
+            blocks.clone(),
+            LayoutOptions {
+                columns,
+                half_rail: true,
+                design: Design {
+                    opener: Opener::Inner,
+                    ending: Ending::BookVolume,
+                    gap: 2,
+                    credit: "校".try_into().unwrap(),
+                    colophon: Colophon::Double,
+                    new_leaf: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        book.set_first_verso(true);
+        let progress = book.progress();
+        book.sample_pages();
+        assert_eq!(progress, book.progress());
+        let later = book.locate(SourcePosition { block: 3, byte: 0 }).unwrap();
+        let pages = book.pages().collect::<Vec<_>>();
+        assert_eq!(book.progress().total_pages, Some(pages.len()));
+        assert_eq!(text(pages.iter().flat_map(|p| &p.glyphs)), "卷一甲卷二乙");
+        assert_eq!(book.source_document().blocks, blocks);
+        for (i, volume) in [(0, "卷一"), (later, "卷二")] {
+            let opening = book.volume_sample(i, false, false).unwrap();
+            let ending = book.volume_sample(i, true, false).unwrap();
+            let plaque = book.volume_sample(i, true, true).unwrap();
+            assert_eq!(book.insert(opening), Some(Insert::Opening));
+            assert_eq!(book.volume_title(ending), volume);
+            assert_eq!(book.insert(ending).unwrap().separate(), columns == 1);
+            assert_eq!(book.insert(plaque), Some(Insert::Colophon));
+            assert_eq!(plaque % 2, 1);
+            assert!(opening < ending && ending < plaque);
+            assert!(pages[opening].glyphs.is_empty() && pages[plaque].glyphs.is_empty());
+        }
+        assert_eq!(book.remove(0, None), Err(LayoutError::EmptyFace));
+        assert_eq!(book.page(later).unwrap(), pages[later]);
+        book.reconfigure(LayoutOptions::default()).unwrap();
+        assert_eq!(book.volume_sample(0, true, false), Ok(0));
+        assert_eq!(book.volume_sample(1, false, false), Ok(1));
+        assert_eq!(book.pages().count(), 2);
+    }
+}
+
+#[test]
+fn dotted_forms_can_change_without_rewriting_quotes_titles_or_anchors() {
+    use moye_model::{BookMarks, QuoteStyle, StopPosition};
+    let source = "甲，乙。“‘山’”《水》\"天\" don't 3.14";
+    let mut options = LayoutOptions {
+        punctuation: Punctuation::Ink,
+        stop_position: StopPosition::Side,
+        quote_style: QuoteStyle::Corner,
+        book_marks: BookMarks::Wave,
+        red_book_wave: true,
+        ..Default::default()
+    };
+    let mut book = edition(vec![Block::paragraph(source)], options);
+    let page = book.page(0).unwrap();
+    let glyphs = &page.glyphs;
+    assert_eq!(text(glyphs.iter()), source);
+    let visible = |page: &Page| {
+        page.glyphs
+            .iter()
+            .filter(|g| !g.hidden)
+            .map(|g| g.display.as_deref().unwrap_or(&g.text))
+            .collect::<String>()
+    };
+    assert_eq!(visible(&page), "甲，乙。「『山』」水「天」 don't 3.14");
+    assert_eq!(text(glyphs.iter().filter(|g| g.wave && g.red_wave)), "水");
+    let dot = &glyphs[1];
+    assert!(dot.wood && !dot.vermilion);
+    near(glyphs[2].y - glyphs[0].y, glyphs[0].advance);
+    options.punctuation = Punctuation::Vermilion;
+    options.stop_position = StopPosition::Lower;
+    options.book_marks = BookMarks::Original;
+    options.quote_style = QuoteStyle::Original;
+    book.reconfigure(options).unwrap();
+    let lower = book.page(0).unwrap();
+    assert_eq!(visible(&lower), source);
+    assert!(lower.glyphs[1].vermilion && lower.glyphs[1].y > dot.y);
+    options.full_stops = true;
+    options.quote_style = QuoteStyle::Hidden;
+    options.book_marks = BookMarks::Hidden;
+    book.reconfigure(options).unwrap();
+    let full = book.page(0).unwrap();
+    assert_eq!(visible(&full), "甲，乙。山水天 don't 3.14");
+    near(
+        full.glyphs[2].y - full.glyphs[0].y,
+        2. * full.glyphs[0].advance,
+    );
+    assert_eq!(book.source_document().blocks[0].text, source);
+}
+
+#[test]
+fn horizontal_digits_are_indivisible_and_han_forms_preserve_each_source_digit() {
+    use moye_model::Digits;
+    let source = "甲乙丙丁戊己庚辛第12卷乾隆25年2026年3.14寸，見[12]。v1.7.1 A12 1234 100 10";
+    let mut options = LayoutOptions {
+        columns: 1,
+        grid_rows: 10,
+        digits: Digits::Horizontal,
+        ..Default::default()
+    };
+    let mut book = session(
+        vec![Block::paragraph(source), Block::paragraph("[12]舊注。")],
+        options,
+    );
+    let pages: Vec<_> = book.pages().collect();
+    let cells = &pages[0].glyphs;
+    let pair = &cells[9..];
+    assert_eq!(text(pair.iter()), "12");
+    near(pair[0].y, pair[1].y);
+    assert!(pair[0].x < pair[1].x);
+    let figures = |pages: &[Page]| {
+        text(
+            pages
+                .iter()
+                .flat_map(|p| &p.glyphs)
+                .filter(|g| g.figure == Digits::Horizontal),
+        )
+    };
+    assert_eq!(figures(&pages), "122510");
+    assert_eq!(pages.iter().flat_map(|p| book.note_links(p)).count(), 2);
+    let anchor = SourcePosition {
+        block: 0,
+        byte: source.find("12").unwrap() + 1,
+    };
+    assert_eq!(book.locate(anchor), Ok(0));
+    options.digit_limit = 4;
+    options.year_digits = Some(Digits::Horizontal);
+    options.volume_digits = Some(Digits::Original);
+    book.reconfigure(options).unwrap();
+    assert_eq!(
+        figures(&book.pages().collect::<Vec<_>>()),
+        "252026123410010"
+    );
+    options.digits = Digits::Han;
+    options.volume_digits = None;
+    options.year_digits = None;
+    book.reconfigure(options).unwrap();
+    let pages: Vec<_> = book.pages().collect();
+    let glyphs = pages
+        .iter()
+        .flat_map(|p| &p.glyphs)
+        .filter(|g| g.source.block == 0);
+    assert_eq!(text(glyphs.clone()), source);
+    let printed: String = glyphs
+        .map(|g| g.display.as_deref().unwrap_or(&g.text))
+        .collect();
+    assert_eq!(printed,"甲乙丙丁戊己庚辛第十二卷乾隆二十五年二〇二六年3.14寸，見[12]。v1.7.1 A12 一千二百三十四 一百 十");
+    assert_eq!(book.locate(anchor), Ok(1));
+    assert_eq!(pages.iter().flat_map(|p| book.note_links(p)).count(), 2);
+    assert_eq!(
+        book.reconfigure(LayoutOptions {
+            digit_limit: 1,
+            ..options
+        }),
+        Err(LayoutError::InvalidOptions)
+    );
+    assert_eq!(book.options(), options);
+}
+
+#[test]
+fn digit_rules_respect_link_anchors_codes_and_two_lane_glosses() {
+    use moye_model::{Annotation, AnnotationKind, Digits, Ink};
+    let raw = "甲[12]【乾隆25年卷12】乙[34]。v2.10.3，版本12，X42，歐é12，001，3.14";
+    let anchor = NoteAnchor {
+        source: SourceRange {
+            block: 0,
+            start: 3,
+            end: 7,
+        },
+        pair: None,
+        definition: false,
+    };
+    let mut book = LayoutSession::new_imported_with_notes(
+        Document {
+            blocks: vec![Block::paragraph(raw)],
+            ..Default::default()
+        },
+        LayoutOptions {
+            digits: Digits::Han,
+            era_digits: Some(Digits::Horizontal),
+            note_digits: Digits::Han,
+            ..Default::default()
+        },
+        false,
+        vec![],
+        false,
+        vec![anchor],
+    )
+    .unwrap();
+    let page = book.page(0).unwrap();
+    let rendered = |page: &Page| {
+        page.glyphs
+            .iter()
+            .map(|g| g.display.as_deref().unwrap_or(&g.text))
+            .collect::<String>()
+    };
+    assert_eq!(
+        rendered(&page),
+        "甲[12]【乾隆25年卷十二】乙[三十四]。v2.10.3，版本12，X42，歐é12，001，3.14"
+    );
+    let pair: Vec<_> = page
+        .glyphs
+        .iter()
+        .filter(|g| g.figure == Digits::Horizontal)
+        .collect();
+    assert_eq!(pair.len(), 2);
+    assert_ne!(pair[0].lane, Lane::Main);
+    assert_eq!(pair[0].lane, pair[1].lane);
+    near(pair[0].y, pair[1].y);
+    book.annotate(
+        Annotation {
+            range: pair[0].source,
+            kind: AnnotationKind::Inline,
+            ink: Ink::Black,
+            text: "校".into(),
+        },
+        "2",
+        false,
+    )
+    .unwrap();
+    let annotated = book.page(0).unwrap();
+    let digits = annotated
+        .glyphs
+        .iter()
+        .filter(|g| g.figure == Digits::Horizontal)
+        .collect::<Vec<_>>();
+    assert_eq!(text(digits.iter().copied()), "25");
+    assert_eq!(digits[0].lane, digits[1].lane);
+    near(digits[0].y, digits[1].y);
+    assert_eq!(text(annotated.flow_ink.iter()), "校");
+    assert!(annotated.flow_ink[0].y >= digits[0].y + digits[0].advance);
+    assert_eq!(rendered(&annotated), rendered(&page));
+    book.reconfigure(LayoutOptions {
+        protect_decimals: false,
+        protect_codes: false,
+        ..book.options()
+    })
+    .unwrap();
+    let unlocked = rendered(&book.page(0).unwrap());
+    assert!(
+        unlocked.ends_with("v2.10.3，版本十二，X42，歐é12，〇〇一，三.一四"),
+        "{unlocked}"
+    );
+}
+
+#[test]
 fn woodblock_grid_fills_the_first_column_and_tracks_original_bytes() {
     let source = format!("{}末", "山，川。".repeat(100));
     let options = LayoutOptions {

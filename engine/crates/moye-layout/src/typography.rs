@@ -39,7 +39,7 @@ pub(super) fn proof_stop(text: &str, at: usize, c: char) -> bool {
         && plain_stop(text, at, c)
 }
 
-fn red_width(c: char) -> Option<u16> {
+pub(super) fn red_width(c: char) -> Option<u16> {
     match c {
         '。' | '｡' | '．' | '﹒' | '︒' | '.' | '！' | '﹗' | '︕' | '!' | '？' | '﹖' | '︖'
         | '?' => Some(176),
@@ -61,10 +61,17 @@ pub(super) enum Ink {
 /// Use the same typecase for the 1024-unit advance and the renderer's face.
 pub(super) fn measure(c: char, prev: Option<char>, style: Punctuation) -> (f32, Ink) {
     let latin = ".,:;!?".contains(c) && prev.is_some_and(|p| p.is_ascii_alphanumeric());
-    let wood = style == Punctuation::Vermilion && !latin;
+    let wood = style.dotted() && !latin;
     if wood {
         if let Some(width) = red_width(c) {
-            return (f32::from(width) / 1024.0, Ink::Red);
+            return (
+                f32::from(width) / 1024.0,
+                if style == Punctuation::Ink {
+                    Ink::Wood
+                } else {
+                    Ink::Red
+                },
+            );
         }
     }
     let (width, ink) = match c {
@@ -195,6 +202,15 @@ impl Style {
                 _ => unreachable!(),
             };
         let mut top = f32::from(options.top_margin);
+        let size = if layer == Layer::Byline {
+            options
+                .design
+                .sizes
+                .size(options.design.sizes.byline, options.font_size, size)
+                .min(451. / f32::from(options.columns))
+        } else {
+            size
+        };
         if layer == Layer::Summary {
             top += 20.0 * factor;
         }
@@ -272,7 +288,7 @@ impl Style {
         {
             return Self::editorial(layer, options, context.continuation);
         }
-        let wood = options.punctuation == Punctuation::Vermilion;
+        let wood = options.punctuation.dotted();
         let text = &block.text[..context.tail.map_or(block.text.len(), |at| at.get())];
         let visible = || {
             text.grapheme_indices(true).filter_map(|(byte, cluster)| {
@@ -334,7 +350,13 @@ impl Style {
                         .map(|_| layout.document.blocks[index + 1].text.as_str())
                 });
                 if let Some(name) = author {
-                    limit -= (30.0 + units(name) * 17.0 * PITCH) * factor;
+                    let byline = options
+                        .design
+                        .sizes
+                        .size(options.design.sizes.byline, options.font_size, 17. * factor)
+                        .min(451. / f32::from(options.columns));
+                    limit -= 30. * factor + units(name) * byline * PITCH;
+                    limit = limit.max(top + 60.);
                 }
                 if let Some(imprint) = &marks.imprint {
                     first -= imprint.prefix_height;
@@ -360,7 +382,14 @@ impl Style {
                 } else {
                     0.0
                 };
-                (nominal * factor)
+                let scale = options.design.sizes;
+                let role = if context.level == 1 {
+                    scale.volume
+                } else {
+                    scale.chapter
+                };
+                scale
+                    .size(role, options.font_size, nominal * factor)
                     .min(((limit - top - reserve) / (units.max(1.0) * PITCH)).max(18.0 * factor))
             }
             BlockKind::Verse if paired && !layout.study() => options.font_size,

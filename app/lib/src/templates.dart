@@ -1,5 +1,3 @@
-import 'package:flutter/foundation.dart' show mapEquals;
-
 import 'book.dart';
 
 /// Body styling only. Text processing, the slip and the output format belong
@@ -19,7 +17,7 @@ class BodyTemplate {
   bool matches(BodyTemplate other) =>
       face == other.face &&
       paper == other.paper &&
-      mapEquals(applyTo(other.layout).toJson(), other.layout.toJson());
+      applyTo(other.layout).matches(other.layout);
 
   Json toJson() => {
     'layout': layout.toJson()

@@ -10,6 +10,7 @@ import 'illustration_dialog.dart';
 import 'opening_text.dart';
 import 'panels.dart'
     show ChoiceRow, border, compactButton, detail, ink, muted, pine, seal;
+import 'proof_surface.dart';
 import 'reader.dart';
 import 'sheet.dart';
 
@@ -20,81 +21,40 @@ const _heading = TextStyle(color: ink, fontWeight: FontWeight.w600);
 
 enum _Mode { text, scan, versions }
 
-class OriginComparison extends StatelessWidget {
+class OriginComparison extends StatefulWidget {
   const OriginComparison({
     super.key,
     required this.reader,
     required this.fonts,
     required this.onClose,
+    this.versionsRequest = 0,
+    this.actions,
   });
 
   final Reader reader;
   final BookFonts fonts;
   final VoidCallback onClose;
+  // A new shortcut request selects the tab without replacing its review.
+  final int versionsRequest;
+  final Widget? actions;
 
   @override
-  Widget build(BuildContext context) => Material(
-    color: _desk,
-    child: ListenableBuilder(
-      listenable: reader,
-      builder: (context, _) {
-        final page = reader.visiblePage;
-        if (reader.edition != null ||
-            page == null ||
-            page.part != BookPart.body) {
-          return _Message(
-            reader.edition != null ? '保版成书没有可对照的重排正文。' : '请打开可重排正文，再进行对照。',
-            actions: [
-              if (reader.edition == null && page != null)
-                TextButton(
-                  onPressed: reader.busy
-                      ? null
-                      : () => reader.view(BookPart.body),
-                  child: const Text('查看正文'),
-                ),
-              TextButton(onPressed: onClose, child: const Text('退出对照')),
-            ],
-          );
-        }
-        return _Pages(
-          key: ObjectKey(reader.selected),
-          reader: reader,
-          page: page,
-          fonts: fonts,
-          onClose: onClose,
-        );
-      },
-    ),
-  );
+  State<OriginComparison> createState() => OriginComparisonState();
 }
 
-class _Pages extends StatefulWidget {
-  const _Pages({
-    super.key,
-    required this.reader,
-    required this.page,
-    required this.fonts,
-    required this.onClose,
-  });
-
-  final Reader reader;
-  final BookPage page;
-  final BookFonts fonts;
-  final VoidCallback onClose;
-
-  @override
-  State<_Pages> createState() => _PagesState();
-}
-
-class _PagesState extends State<_Pages> {
+class OriginComparisonState extends State<OriginComparison> {
   Reader get reader => widget.reader;
-  BookPage get page => widget.page;
+  BookPage? _page;
+  BookPage get page => _page!;
+  QueueEntry? _entry;
+  final _proof = GlobalKey<ProofSurfaceState>();
+  bool _correcting = false;
   final _scanZoom = TransformationController();
   final _bodyZoom = TransformationController();
   final _scanView = GlobalKey();
   final _bodyView = GlobalKey();
   final _versions = GlobalKey<CollationPanelState>();
-  late _Mode _mode = page.origins.isEmpty ? _Mode.text : _Mode.scan;
+  _Mode _mode = _Mode.text;
   bool get _text => _mode == _Mode.text;
   bool _showSource = true;
   Future<List<OpeningParagraph>>? _opening;
@@ -111,27 +71,57 @@ class _PagesState extends State<_Pages> {
   @override
   void initState() {
     super.initState();
-    _followPage();
-    _syncImage(null);
+    reader.addListener(_changed);
+    _syncPage();
   }
 
   @override
-  void didUpdateWidget(_Pages oldWidget) {
+  void didUpdateWidget(OriginComparison oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.page != page) {
-      final previous = _mode == _Mode.scan
-          ? _fixed ?? oldWidget.page.origins[_block]
-          : null;
-      if (oldWidget.page.index == page.index) _fixed = null;
-      _followPage();
-      _syncImage(previous);
-    } else if (oldWidget.fonts != widget.fonts) {
+    if (oldWidget.reader != reader) {
+      oldWidget.reader.removeListener(_changed);
+      reader.addListener(_changed);
+      _syncPage();
+    }
+    if (oldWidget.versionsRequest != widget.versionsRequest) {
+      _switchMode(_Mode.versions);
+    }
+    if (oldWidget.fonts != widget.fonts && _page != null) {
       _fonts = widget.fonts.preparePreview(page).loading;
     }
   }
 
+  void _changed() => setState(_syncPage);
+
+  void _syncPage() {
+    final next = reader.visiblePage;
+    // A committed correction invalidates the old leaf before the bridge
+    // returns its replacement. Never display it or lose the comparison mode.
+    if (next == null || next.part != BookPart.body || reader.edition != null) {
+      return;
+    }
+    if (next == _page) return;
+    final previous = _page == null ? null : _origin;
+    final fresh = _page == null || _entry != reader.selected;
+    if (fresh) {
+      _entry = reader.selected;
+      _fixed = null;
+      _correcting = false;
+      _showSource = true;
+      _mode = widget.versionsRequest != 0
+          ? _Mode.versions
+          : next.origins.isEmpty
+          ? _Mode.text
+          : _Mode.scan;
+    }
+    _page = next;
+    _followPage();
+    _syncImage(previous);
+  }
+
   @override
   void dispose() {
+    reader.removeListener(_changed);
     _image?.evict();
     _scanZoom.dispose();
     _bodyZoom.dispose();
@@ -141,7 +131,7 @@ class _PagesState extends State<_Pages> {
   void _followPage() {
     _opening = null;
     _fonts = widget.fonts.preparePreview(page).loading;
-    _bodyZoom.value = Matrix4.identity();
+    if (!_correcting) _bodyZoom.value = Matrix4.identity();
     final anchor = reader.originBlock;
     _block =
         (_text || page.origins.isNotEmpty) &&
@@ -150,6 +140,28 @@ class _PagesState extends State<_Pages> {
         : _text
         ? page.glyphs.firstOrNull?.source.block
         : page.origins.values.firstOrNull?.block;
+    if (_correcting && _bodyZoom.value.getMaxScaleOnAxis() > 1) {
+      final leaf = page;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _correcting && reader.visiblePage == leaf) {
+          _reveal(
+            leaf.glyphs
+                .where(
+                  (g) => g.source == reader.originAnchor && !_bounds(g).isEmpty,
+                )
+                .firstOrNull,
+          );
+        }
+      });
+    }
+  }
+
+  bool escape() {
+    if (!_correcting) return false;
+    if (_proof.currentState?.escape() != true) {
+      setState(() => _correcting = false);
+    }
+    return true;
   }
 
   Future<void> _switchMode(_Mode next) async {
@@ -160,6 +172,7 @@ class _PagesState extends State<_Pages> {
     final previous = _origin;
     setState(() {
       _mode = next;
+      _correcting = false;
       _fixed = null;
       _showSource = true;
       if (_text) {
@@ -224,32 +237,35 @@ class _PagesState extends State<_Pages> {
   }
 
   void _pointTo(int block) {
+    if (reader.busy || reader.visiblePage != page) return;
+    _proof.currentState?.clearSelection();
     _select(block);
+    _reveal(
+      page.glyphs
+          .where((g) => g.source.block == block && !_bounds(g).isEmpty)
+          .firstOrNull,
+    );
+  }
+
+  void _reveal(Glyph? glyph) {
     // A different source can start outside the magnified viewport. Keep the
     // user's scale and reveal its first printed line, never a guessed scan box.
     final scale = _bodyZoom.value.getMaxScaleOnAxis();
-    if (scale <= 1) return;
+    if (scale <= 1 || glyph == null) return;
     final size = (_bodyView.currentContext ?? _scanView.currentContext)?.size;
-    final glyph = page.glyphs
-        .where((g) => g.source.block == block && !_bounds(g).isEmpty)
-        .firstOrNull;
-    if (size == null || glyph == null) return;
+    if (size == null) return;
     final fit = applyBoxFit(
       BoxFit.contain,
       Size(page.width, page.height),
       size,
     );
-    final sheet = Alignment.center.inscribe(
-      fit.destination,
-      Offset.zero & size,
-    );
-    final point =
-        sheet.topLeft + _bounds(glyph).center * (sheet.width / page.width);
-    final offset = size.center(Offset.zero) - point * scale;
+    final paper = fit.destination;
+    final point = _bounds(glyph).center * (paper.width / page.width);
+    final offset = paper.center(Offset.zero) - point * scale;
     _bodyZoom.value = Matrix4.diagonal3Values(scale, scale, 1)
       ..setTranslationRaw(
-        offset.dx.clamp(size.width * (1 - scale), 0.0),
-        offset.dy.clamp(size.height * (1 - scale), 0.0),
+        offset.dx.clamp(paper.width * (1 - scale), 0.0),
+        offset.dy.clamp(paper.height * (1 - scale), 0.0),
         0,
       );
   }
@@ -300,7 +316,7 @@ class _PagesState extends State<_Pages> {
 
   String _excerpt(int? block) => page.glyphs
       .where((g) => g.source.block == block && !g.hidden)
-      .map((g) => page.displayText(g.text))
+      .map((g) => page.displayText(g.printed))
       .join()
       .trim();
 
@@ -475,35 +491,56 @@ class _PagesState extends State<_Pages> {
     );
   }
 
-  Widget _paper() => PageGestures(
-    key: _bodyView,
-    transform: _bodyZoom,
-    onTurn: _turn,
-    child: PreviewPaper(
+  Widget _paper() {
+    final leaf = page;
+    final paper = PreviewPaper(
       page: page,
-      child: LayoutBuilder(
-        builder: (context, box) => GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapUp: (tap) {
-            final point = tap.localPosition * (page.width / box.maxWidth);
-            final blocks = {
-              for (final g in page.glyphs)
-                if (_bounds(g).contains(point)) g.source.block,
-            };
-            if (blocks.length == 1) _select(blocks.single);
-          },
-          child: Semantics(
-            label: '正文第 ${page.index + 1} 页，${page.sourceText}',
-            child: CustomPaint(
-              painter: SheetPainter(page, reader.options, widget.fonts),
-              foregroundPainter: _BlockHighlight(page, _block),
-              child: const SizedBox.expand(),
+      child: PageGestures(
+        key: _bodyView,
+        transform: _bodyZoom,
+        onTurn: _turn,
+        child: LayoutBuilder(
+          builder: (context, box) => GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: (tap) {
+              final point = tap.localPosition * (page.width / box.maxWidth);
+              final blocks = {
+                for (final g in page.glyphs)
+                  if (_bounds(g).contains(point)) g.source.block,
+              };
+              if (blocks.length == 1) _select(blocks.single);
+            },
+            child: Semantics(
+              label: '正文第 ${page.index + 1} 页，${page.sourceText}',
+              child: CustomPaint(
+                painter: SheetPainter(
+                  page,
+                  reader.options,
+                  widget.fonts,
+                  sampleTarget: _correcting ? reader.proofTarget : null,
+                ),
+                foregroundPainter: _correcting
+                    ? null
+                    : _BlockHighlight(page, _block),
+                child: const SizedBox.expand(),
+              ),
             ),
           ),
         ),
       ),
-    ),
-  );
+    );
+    if (!_correcting) return paper;
+    return ProofSurface(
+      key: _proof,
+      reader: reader,
+      leaves: [leaf],
+      transform: _bodyZoom,
+      activate: (current) => !reader.busy && current == reader.visiblePage,
+      onSelect: (source) => _select(source.block),
+      onPlate: null,
+      child: paper,
+    );
+  }
 
   Widget _arrow(int delta, bool wide) => _button(
     delta < 0 ? '上一正文页' : '下一正文页',
@@ -608,6 +645,25 @@ class _PagesState extends State<_Pages> {
         : '本次导入时提取的文字';
   }
 
+  Widget _correctionButton(bool wide) => Semantics(
+    selected: _correcting,
+    child: TextButton(
+      style: compactButton(touch: !wide).copyWith(
+        backgroundColor: WidgetStatePropertyAll(_correcting ? pine : _sage),
+        foregroundColor: WidgetStatePropertyAll(
+          _correcting ? Colors.white : pine,
+        ),
+      ),
+      onPressed: reader.busy
+          ? null
+          : () => setState(() {
+              _correcting = !_correcting;
+              _showSource = false;
+            }),
+      child: Text(_correcting ? '完成校改' : '校改'),
+    ),
+  );
+
   Widget _header(bool scan, bool wide) {
     final selection = _selection;
     final chapter = scan ? -1 : reader.currentChapter;
@@ -615,7 +671,7 @@ class _PagesState extends State<_Pages> {
       height: wide ? 56 : 50,
       child: Row(
         children: [
-          if (wide) ...[
+          if (wide && (scan || widget.actions == null)) ...[
             Icon(scan ? _sourceIcon : Icons.menu_book_outlined, size: 19),
             const SizedBox(width: 7),
             Text(scan ? _sourceName : '重排页', style: _heading),
@@ -641,14 +697,24 @@ class _PagesState extends State<_Pages> {
               ),
             ),
             if (wide) _arrow(-1, wide),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 96),
+            Flexible(
+              fit: FlexFit.loose,
               child: FittedBox(
                 fit: BoxFit.scaleDown,
                 child: Text(_number, style: _heading),
               ),
             ),
             if (wide) _arrow(1, wide),
+            if (widget.actions != null && _correcting)
+              _button(
+                '撤销',
+                Icons.undo,
+                reader.canUndo && !reader.busy ? reader.undo : null,
+                wide,
+              ),
+            if (reader.selected != null &&
+                (_correcting || page.glyphs.isNotEmpty))
+              _correctionButton(wide),
           ],
           if (!wide && (!scan || !_text)) _zoom(scan, wide),
         ],
@@ -656,7 +722,7 @@ class _PagesState extends State<_Pages> {
     );
   }
 
-  Widget _pane(bool scan, bool wide) => Container(
+  Widget _pane(bool scan, bool wide, {bool entering = false}) => Container(
     color: wide && scan ? _tray : _desk,
     padding: EdgeInsets.fromLTRB(
       wide ? 24 : 14,
@@ -666,7 +732,7 @@ class _PagesState extends State<_Pages> {
     ),
     child: Column(
       children: [
-        _header(scan, wide),
+        if (!entering) _header(scan, wide),
         Expanded(
           key: scan ? const ValueKey('source') : const ValueKey('reflow'),
           child: !scan
@@ -735,7 +801,7 @@ class _PagesState extends State<_Pages> {
       child: Row(
         children: [
           if (wide && _text)
-            const Text('点选段落或竖排文字定位', style: detail)
+            Text(_correcting ? '在重排页点字或沿竖栏拖选' : '点选段落或竖排文字定位', style: detail)
           else if (wide)
             _zoom(true, wide)
           else
@@ -808,6 +874,12 @@ class _PagesState extends State<_Pages> {
             ),
           ),
         ),
+        if (widget.actions != null && reader.selected?.unsaved == true)
+          const Tooltip(
+            message: '书稿未保存',
+            child: Icon(Icons.circle, size: 7, color: seal),
+          ),
+        ?widget.actions,
         _button('退出对照', Icons.close, () {
           final versions = _versions.currentState;
           if (versions == null) {
@@ -821,59 +893,92 @@ class _PagesState extends State<_Pages> {
   );
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, box) {
-      final wide = box.maxWidth >= 760 && box.maxWidth >= box.maxHeight;
-      return Column(
-        children: [
-          _tabs(wide),
-          const Divider(height: 1),
-          if (reader.failed)
-            _line(reader.message!, style: const TextStyle(color: seal)),
-          if (_mode == _Mode.versions)
-            Expanded(
-              child: reader.selected == null
-                  ? const _Message('请先将甲本加入排印队列。')
-                  : CollationPanel(
-                      reader,
-                      reader.selected!,
-                      key: _versions,
-                      onClose: widget.onClose,
-                    ),
-            )
-          else ...[
-            Expanded(
-              child: wide
-                  ? Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(child: _pane(true, true)),
-                            const VerticalDivider(width: 1),
-                            Expanded(child: _pane(false, true)),
-                          ],
-                        ),
-                        if (_image != null)
-                          Material(
-                            color: Colors.white,
-                            elevation: 2,
-                            shape: const CircleBorder(
-                              side: BorderSide(color: border),
-                            ),
-                            child: _linkButton(true),
-                          ),
-                      ],
-                    )
-                  : _pane(_showSource, false),
+  Widget build(BuildContext context) =>
+      Material(color: _desk, child: _comparison());
+
+  Widget _comparison() {
+    final visible = reader.visiblePage;
+    if (reader.edition != null ||
+        visible == null ||
+        visible.part != BookPart.body) {
+      if (reader.busy && visible == null) {
+        return const Center(child: CircularProgressIndicator());
+      }
+      return _Message(
+        reader.edition != null
+            ? '保版成书没有可对照的重排正文。'
+            : reader.message ?? '请打开可重排正文，再进行对照。',
+        actions: [
+          if (reader.edition == null && visible != null)
+            TextButton(
+              onPressed: reader.busy ? null : () => reader.view(BookPart.body),
+              child: const Text('查看正文'),
             ),
-            if (!wide) _switcher(),
-            _footer(wide),
-          ],
+          TextButton(onPressed: widget.onClose, child: const Text('退出对照')),
         ],
       );
-    },
-  );
+    }
+    return LayoutBuilder(
+      builder: (context, box) {
+        final wide = box.maxWidth >= 760 && box.maxWidth >= box.maxHeight;
+        final entering =
+            _correcting &&
+            (wide || !_showSource) &&
+            View.of(context).viewInsets.bottom > 0;
+        return Column(
+          children: [
+            if (!entering) ...[_tabs(wide), const Divider(height: 1)],
+            if (reader.failed)
+              _line(reader.message!, style: const TextStyle(color: seal)),
+            if (_mode == _Mode.versions)
+              Expanded(
+                child: reader.selected == null
+                    ? const _Message('请先将甲本加入排印队列。')
+                    : CollationPanel(
+                        reader,
+                        reader.selected!,
+                        key: _versions,
+                        onClose: widget.onClose,
+                      ),
+              )
+            else ...[
+              Expanded(
+                child: wide && !entering
+                    ? Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(child: _pane(true, true)),
+                              const VerticalDivider(width: 1),
+                              Expanded(child: _pane(false, true)),
+                            ],
+                          ),
+                          if (_image != null)
+                            Material(
+                              color: Colors.white,
+                              elevation: 2,
+                              shape: const CircleBorder(
+                                side: BorderSide(color: border),
+                              ),
+                              child: _linkButton(true),
+                            ),
+                        ],
+                      )
+                    : _pane(
+                        !entering && _showSource,
+                        false,
+                        entering: entering,
+                      ),
+              ),
+              if (!wide && !entering) _switcher(),
+              if (!entering) _footer(wide),
+            ],
+          ],
+        );
+      },
+    );
+  }
 }
 
 Widget _line(String value, {TextStyle? style}) =>
@@ -921,9 +1026,8 @@ class _Message extends StatelessWidget {
   );
 }
 
-Rect _bounds(Glyph g) => g.hidden || g.advance <= 0 || g.text.trim().isEmpty
-    ? Rect.zero
-    : Rect.fromLTWH(g.x - g.fontSize / 2, g.y, g.fontSize, g.advance);
+Rect _bounds(Glyph g) =>
+    g.hidden || g.advance <= 0 || g.text.trim().isEmpty ? Rect.zero : g.hitRect;
 
 // A scan origin belongs to a block, not a column or a rectangle on the scan.
 class _BlockHighlight extends CustomPainter {

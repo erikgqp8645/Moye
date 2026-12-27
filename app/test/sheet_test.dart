@@ -73,10 +73,11 @@ void main() {
     final reader = Reader(await startNativeEngine());
     addTearDown(reader.dispose);
     await reader.openDraft(Manuscript(title: '刻本', text: '${'日' * 200}末'));
-    for (final (single, sides, black) in [
-      (false, true, true),
-      (true, false, false),
-      (false, false, true),
+    for (final (single, sides, black, frameless) in [
+      (false, true, true, false),
+      (true, false, false, false),
+      (false, false, true, false),
+      (false, true, true, true),
     ]) {
       final options = LayoutOptions(
         columns: 10,
@@ -86,6 +87,7 @@ void main() {
         singleFrame: single,
         sideDouble: sides,
         blackMouth: black,
+        frameless: frameless,
       );
       await reader.goTo(0);
       await reader.configure(options);
@@ -108,6 +110,56 @@ void main() {
       expect(reader.page!.sourceText, '末');
     }
     await reader.shutdown();
+  });
+
+  test('无框无界不绘制框线、版口或鱼尾，PNG 仍保留纸纹和文字', () async {
+    final fonts = await BookFonts.load();
+    const options = LayoutOptions(
+      halfRail: false,
+      blackMouth: true,
+      frameless: true,
+    );
+    expect(
+      (await pixels(SheetPainter(sheet([]), options, fonts)))
+          .every((v) => v == 255),
+      isTrue,
+    );
+    final engine = await startNativeEngine();
+    addTearDown(engine.shutdown);
+    final opened = await engine.open(
+      const Manuscript(title: '溪山', text: '# 小記\n春風拂過。'),
+      options,
+    );
+    Future<BookPage> read(BookPart part, int index) async => (await engine.page(
+      opened.session,
+      index,
+      part: part,
+      book: BookOptions(style: defaultStyle.withPaper(BodyPaper.xuan)),
+      deferTargets: false,
+    )).page!;
+    for (final part in [BookPart.contents, BookPart.body]) {
+      final page = await read(part, 0);
+      final png = await PageImage(page).render(
+        fonts: fonts,
+        options: options,
+        read: read,
+        cancelled: () => false,
+      );
+      final codec = await instantiateImageCodec(png!);
+      final image = (await codec.getNextFrame()).image;
+      final data = (await image.toByteData())!;
+      image.dispose();
+      codec.dispose();
+      int red(int x, int y) => data.getUint8((y * 1100 + x) * 4);
+      for (final y in [112, 200, 320, 1220, 1400]) {
+        expect(red(99, y), greaterThan(160));
+      }
+      expect(
+        {for (var x = 0; x < 1100; x++) red(x, 112)}.length,
+        greaterThan(1),
+      );
+      expect(Uint8List.sublistView(data).any((v) => v < 120), isTrue);
+    }
   });
 
   test('刻本左右双边只加竖线，黑口避开题名且在半边图像中沿折口对齐', () async {
@@ -171,13 +223,16 @@ void main() {
     }
   });
 
-  test('带评点的单页图在正文和天头、地脚印墨，隐藏后恢复原图', () async {
+  test('带评点的单页图印出五种批语和字旁标记，隐藏后逐像素恢复含底本夹注的原图', () async {
     final engine = await startNativeEngine();
     addTearDown(engine.shutdown);
     final fonts = await BookFonts.load();
-    const options = LayoutOptions();
+    const options = LayoutOptions(columns: 9, fontSize: 25);
     final book = await engine.open(
-      const Manuscript(title: '雨', text: '聽雨。'),
+      const Manuscript(
+        title: '江南小記',
+        text: '薄暮，舟入柳陰。篙聲一歇，隔岸忽聞茶香。循香而往，得小院。\n月色如水，庭前桂影【舊本作槐影】疏。風過短牆，落花滿袖。',
+      ),
       options,
     );
     Future<Uint8List> image() async {
@@ -197,20 +252,46 @@ void main() {
     }
 
     final before = await image();
-    for (final (kind, text) in [
-      (AnnotationKind.dot, ''),
-      (AnnotationKind.brow, '眉批'),
-      (AnnotationKind.summary, '篇末'),
+    final original = (await engine.page(book.session, 0)).page!;
+    for (final (kind, text, expected) in [
+      (AnnotationKind.dot, '', '入'),
+      (AnnotationKind.brow, '未見人家先聞茶香', '聞'),
+      (AnnotationKind.summary, '一篇起於柳陰', '舟'),
+      (AnnotationKind.side, '有神', '入'),
+      (AnnotationKind.inline, '一入字寫盡舟行之輕', '舟入柳陰'),
+      (AnnotationKind.paragraph, '篙聲既歇，茶香方至。轉得極輕。', '篙'),
     ]) {
-      const span = (start: (block: 0, byte: 0), end: (block: 0, byte: 6));
+      final start = original.glyphs
+          .firstWhere((g) => g.text == expected[0])
+          .source;
+      final end = original.glyphs
+          .firstWhere((g) => g.text == expected[expected.length - 1])
+          .endByte;
+      final span = (start: start, end: (block: 0, byte: end));
       await engine.annotate(
         book.session,
         BookAnnotation(span, kind, AnnotationInk.vermilion, text),
-        '聽雨',
+        expected,
         remove: false,
       );
     }
     final after = await image();
+    final page = (await engine.page(book.session, 0)).page!;
+    for (final word in ['有', '盡', '舟', '篙']) {
+      final g = page.annotations.glyphs.singleWhere((g) => g.text == word);
+      var red = 0;
+      for (var y = (g.y * 2).floor(); y < (g.y + g.fontSize) * 2; y++) {
+        for (
+          var x = (g.x * 2 - g.fontSize).floor();
+          x < g.x * 2 + g.fontSize;
+          x++
+        ) {
+          final i = (y * 1100 + x) * 4;
+          if (after[i] - after[i + 1] > 50) red++;
+        }
+      }
+      expect(red, greaterThan(0), reason: g.text);
+    }
     final regions = <String>{};
     for (var i = 0; i < after.length; i += 4) {
       if (before[i + 1] - after[i + 1] < 60 || after[i] - after[i + 1] < 50) {

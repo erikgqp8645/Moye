@@ -10,6 +10,7 @@ import 'src/files.dart';
 import 'src/fonts.dart';
 import 'src/panels.dart';
 import 'src/reader.dart';
+import 'src/recovery_dialog.dart';
 import 'src/workspace.dart';
 
 void main(List<String> arguments) =>
@@ -87,6 +88,7 @@ class _LaunchState extends State<_Launch> {
   final _incoming = <String>[];
   bool _visible = false;
   bool _exiting = false;
+  bool _checkRecovery = false;
 
   @override
   void initState() {
@@ -115,6 +117,8 @@ class _LaunchState extends State<_Launch> {
           _exiting = false;
         }
       },
+      onHide: () => unawaited(_reader?.flushRecovery()),
+      onPause: () => unawaited(_reader?.flushRecovery()),
       onDetach: () => unawaited(_reader?.shutdown()),
     );
   }
@@ -128,11 +132,14 @@ class _LaunchState extends State<_Launch> {
 
   Future<void> _openIncoming() async {
     final reader = _reader;
-    if (!mounted ||
-        !_visible ||
-        reader == null ||
-        reader.busy ||
-        _incoming.isEmpty) {
+    if (!mounted || !_visible || _exiting || reader == null || reader.busy) {
+      return;
+    }
+    if (_incoming.isEmpty) {
+      if (_checkRecovery) {
+        _checkRecovery = false;
+        await showRecoveryDialog(context, reader, startup: true);
+      }
       return;
     }
     final paths = _incoming.toList();
@@ -169,6 +176,7 @@ class _LaunchState extends State<_Launch> {
     final reader = _reader = Reader(engine);
     await reader.initialize();
     if (mounted) {
+      _checkRecovery = true;
       reader.addListener(_openIncoming);
       _openIncoming();
     }

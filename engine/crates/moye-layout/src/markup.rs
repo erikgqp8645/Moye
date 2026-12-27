@@ -1,5 +1,5 @@
 use crate::notes::Endpoint;
-use moye_model::{Block, BlockKind};
+use moye_model::{Block, BlockKind, BookMarks, LayoutOptions, QuoteStyle};
 use std::ops::Range;
 
 #[derive(Default)]
@@ -10,6 +10,7 @@ pub(super) struct Markup {
     pub heading: Option<Range<usize>>,
     titles: Vec<Range<usize>>,
     hidden_marks: Vec<usize>,
+    opening_quotes: Vec<usize>,
 }
 
 pub(super) struct Imprint {
@@ -25,6 +26,7 @@ pub(super) static EMPTY: Markup = Markup {
     heading: None,
     titles: Vec::new(),
     hidden_marks: Vec::new(),
+    opening_quotes: Vec::new(),
 };
 
 fn is_number(c: char) -> bool {
@@ -87,18 +89,23 @@ impl Markup {
     /// inside a long gloss, or in the middle of a title within that gloss.
     pub fn scan(
         block: &Block,
-        wood: bool,
+        options: LayoutOptions,
         endpoints: &[Endpoint],
         book_lines: bool,
         glosses: bool,
     ) -> Option<Box<Self>> {
         let text = &block.text;
+        let wood = options.punctuation.dotted();
+        let scan_quotes =
+            wood || matches!(options.quote_style, QuoteStyle::Hidden | QuoteStyle::Corner);
+        let lines = options.book_marks == BookMarks::Wave
+            && options.punctuation != moye_model::Punctuation::Plain;
+        let old_lines = options.book_marks == BookMarks::Auto && wood;
         let notes = glosses && !(block.kind == BlockKind::Heading && work_parts(text).is_some());
         if endpoints.is_empty()
             && !(notes && text.contains(['【', '（', '(', '〔'])
-                || wood
-                    && (text.contains(['"', '\'', '＂', '＇'])
-                        || book_lines && text.contains('《')))
+                || scan_quotes && text.contains(['"', '\'', '＂', '＇'])
+                || (lines || old_lines && book_lines) && text.contains('《'))
         {
             return None;
         }
@@ -114,7 +121,7 @@ impl Markup {
         let mut pending = [None; 4];
         for (byte, c) in text.char_indices() {
             let end = byte + c.len_utf8();
-            if wood {
+            if scan_quotes {
                 if let Some(i) = ['"', '\'', '＂', '＇'].iter().position(|&q| c == q) {
                     let after_word = text[..byte].ends_with(|p: char| p.is_ascii_alphanumeric());
                     let apostrophe = matches!(c, '\'' | '＇')
@@ -123,6 +130,7 @@ impl Markup {
                     if !apostrophe {
                         if let Some(open) = pending[i].take() {
                             marks.hidden_marks.extend([open, byte]);
+                            marks.opening_quotes.push(open);
                         } else if !after_word {
                             pending[i] = Some(byte);
                         }
@@ -166,19 +174,20 @@ impl Markup {
             closers.push(close);
         }
         marks.hidden_marks.sort_unstable();
-        if wood && text.contains('《') {
+        marks.opening_quotes.sort_unstable();
+        if (lines || old_lines) && text.contains('《') {
             let heading = block.kind == BlockKind::Heading;
             let mut from = 0;
             for note in &marks.notes {
-                if book_lines && !heading {
+                if lines || book_lines && !heading {
                     book_titles(text, from..note.start, &mut marks.titles);
                 }
-                if !heading || book_lines {
+                if lines || !heading || book_lines {
                     book_titles(text, note.clone(), &mut marks.titles);
                 }
                 from = note.end;
             }
-            if book_lines && !heading {
+            if lines || book_lines && !heading {
                 book_titles(text, from..text.len(), &mut marks.titles);
             }
         }
@@ -202,6 +211,19 @@ impl Markup {
             }
             _ => "「」『』“”‘’﹁﹂﹃﹄〝〞〟«»‹›".contains(c),
         }
+    }
+
+    pub fn corner(&self, text: &str, byte: usize, c: char) -> Option<char> {
+        if matches!(c, '【' | '】') || !self.hidden_mark(text, byte, c) {
+            return None;
+        }
+        let open = "「『“‘﹁﹃〝«‹".contains(c) || self.opening_quotes.binary_search(&byte).is_ok();
+        Some(match (open, "『』‘’﹃﹄‹›'＇".contains(c)) {
+            (true, false) => '「',
+            (false, false) => '」',
+            (true, true) => '『',
+            (false, true) => '』',
+        })
     }
 
     pub fn wave(&self, byte: usize) -> bool {

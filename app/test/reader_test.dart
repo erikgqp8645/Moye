@@ -30,6 +30,21 @@ Future<ByteData> imagePixels(File file, int pages) async {
   }
 }
 
+class _StagedFonts extends Fake implements BookFonts {
+  _StagedFonts(this.fonts);
+  final BookFonts fonts;
+  final writes = <Directory>[];
+
+  @override
+  Future<void> writeTo(
+    Directory directory, {
+    Iterable<BodyFace> faces = const [],
+  }) async {
+    writes.add(directory);
+    await fonts.writeTo(directory, faces: faces);
+  }
+}
+
 // Delay only the start reply: the native writer can already be publishing.
 class _HeldStart extends Fake implements Engine {
   _HeldStart(this.engine);
@@ -160,6 +175,105 @@ void main() {
     await reader.openDraft(const Manuscript(title: '別卷', text: '夜雨。'));
     expect(await stale, isNull);
     expect(reader.visiblePage!.part, BookPart.cover);
+  });
+
+  test('线装首面独立，从目录连续配到正文；换装不复用旧对页或移动锚点', () async {
+    await reader.openDraft(
+      const Manuscript(title: '小集', text: '春\n夏\n秋\n冬\n末'),
+    );
+    for (final halfRail in [true, false]) {
+      await reader.configure(LayoutOptions(columns: 2, halfRail: halfRail));
+      reader.setPreview(
+        pages: PreviewPages.double,
+        binding: PreviewBinding.butterfly,
+      );
+      await reader.loadOutline(0);
+      final first = (await reader.readSpread())!;
+      final pending = reader.readSpread();
+      reader.setPreview(binding: PreviewBinding.thread);
+      expect(await pending, isNull);
+      expect(reader.activateLeaf(first, first.left!), isFalse);
+      final single = (await reader.readSpread())!;
+      expect(single.right, same(first.right));
+      expect(single.left, isNull);
+      expect(single.turn(true, cover: false), isNull);
+      expect(single.turn(true, cover: true)?.part, BookPart.cover);
+      expect(single.turn(false, cover: true), (part: BookPart.body, index: 0));
+      await reader.goTo(1);
+      final page = reader.page;
+      final middle = (await reader.readSpread())!;
+      expect(middle.left, same(page));
+      expect(middle.right.index, 0);
+      expect(middle.right.verso, halfRail);
+      expect(middle.left!.verso, isFalse);
+      expect(middle.turn(true, cover: true), (
+        part: BookPart.contents,
+        index: 0,
+      ));
+      expect(middle.turn(false, cover: true), (part: BookPart.body, index: 2));
+      await reader.goTo(2);
+      final end = (await reader.readSpread())!;
+      expect(end.left, isNull);
+      expect(end.turn(false, cover: true), isNull);
+      expect(end.turn(true, cover: true), (part: BookPart.body, index: 1));
+      reader.setPreview(pages: PreviewPages.single);
+      expect(await reader.readSpread(), isNull);
+      expect(reader.preview.binding, PreviewBinding.thread);
+      reader.setPreview(pages: PreviewPages.auto);
+      expect((await reader.readSpread())!.left, isNull);
+    }
+  });
+
+  test('阅读偏好独立于书稿和输出，重启保留；两页原目录与正文按物理页换装', () async {
+    final root = await Directory.systemTemp.createTemp('moye-preview-');
+    addTearDown(() => root.delete(recursive: true));
+    final prefs = File.fromUri(root.uri.resolve('preferences.json'));
+    await reader.initialize(preferencesFile: prefs);
+    expect(reader.preview, defaultPreview);
+    final text = await File.fromUri(root.uri.resolve('原稿.txt'))
+        .writeAsString('春风。');
+    await reader.openFile(text.path);
+    await reader.chooseOutput(root);
+    await reader.export(await BookFonts.load(), BookFormat.pdf, Rect.zero);
+    final receipt = reader.selected!.lastSaved!;
+    final layout = reader.options;
+    final publication = reader.publication;
+    reader.setPreview(
+      pages: PreviewPages.double,
+      binding: PreviewBinding.thread,
+    );
+    expect(reader.selected!.unsaved, isFalse);
+    expect(reader.selected!.lastSaved, same(receipt));
+    expect(reader.options, same(layout));
+    expect(reader.publication, same(publication));
+    reader.setFormat(BookFormat.epub);
+    await reader.shutdown();
+    final restored = Reader(await startNativeEngine());
+    addTearDown(restored.shutdown);
+    await restored.initialize(preferencesFile: prefs);
+    expect(restored.preview, (
+      pages: PreviewPages.double,
+      binding: PreviewBinding.thread,
+    ));
+    final pdf = await writeTestEdition(
+      File.fromUri(root.uri.resolve('原书.pdf')),
+    );
+    await restored.openFile(pdf.path);
+    if (!restored.edition!.canRender) return;
+    await restored.loadOutline(1);
+    final spread = (await restored.readSpread())!;
+    expect(spread.right.original!.index, 1);
+    expect(spread.left!.original!.index, 2);
+    expect(spread.left!.part, BookPart.body);
+    expect(restored.activateLeaf(spread, spread.left!), isTrue);
+    restored.setPreview(binding: PreviewBinding.butterfly);
+    final rebound = (await restored.readSpread())!;
+    expect(rebound.right, same(spread.left));
+    expect(rebound.left!.original!.index, 3);
+    expect(rebound.turn(true, cover: true), (
+      part: BookPart.contents,
+      index: 1,
+    ));
   });
 
   test('无偏好时示例、新稿和导入共用玄金朱批；恢复默认保留手填题签、校改和格式', () async {
@@ -1975,6 +2089,77 @@ void main() {
     expect(await saved.readAsBytes(), before);
     expect(await file.readAsBytes(), original);
     expect(await copy.readAsBytes(), original);
+  });
+
+  test('仅已核验且不制封面的保版批次免写字库，未读、混批、补字与换签仍制备', () async {
+    final root = await Directory.systemTemp.createTemp('moye-stage-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = await writeTestEdition(
+      File.fromUri(root.uri.resolve('甲.pdf')),
+    );
+    final second = await source.copy(root.uri.resolve('乙.pdf').toFilePath());
+    final fonts = _StagedFonts(await BookFonts.load());
+    await reader.chooseOutput(root);
+    await reader.openPaths([source.path, second.path]);
+    final first = reader.selected!;
+    final lazy = reader.queue.last;
+    await reader.setStyle(reader.publication.style.withCover(false));
+    await reader.applyStyleToQueue();
+    expect(lazy.book, isNull);
+
+    Future<void> export(
+      BookFormat format, {
+      bool all = false,
+      required bool stages,
+    }) async {
+      final before = fonts.writes.length;
+      await reader.export(fonts, format, Rect.zero, all: all);
+      expect(reader.failed, isFalse, reason: reader.message);
+      expect(fonts.writes.length, before + (stages ? 1 : 0));
+      if (stages) expect(await fonts.writes.last.exists(), isFalse);
+    }
+
+    await export(BookFormat.pdf, all: true, stages: true);
+    expect(lazy.isEdition, isTrue);
+    expect(lazy.book, isNull);
+    await export(BookFormat.pdf, all: true, stages: true);
+    await reader.select(lazy);
+    expect(lazy.book!.edition, isNotNull);
+    for (final format in BookFormat.values) {
+      if (format.unavailableReason(reader.edition) != null) continue;
+      await export(format, all: true, stages: false);
+      for (final entry in [first, lazy]) {
+        final result = entry.lastSaved!.result;
+        expect(entry.generated, format);
+        expect((result.pages, result.bodyPages), (5, 3));
+        final file = File(result.path);
+        switch (format) {
+          case BookFormat.pdf:
+            expect(await file.readAsBytes(), await source.readAsBytes());
+          case BookFormat.epub:
+            expect((await file.readAsBytes()).take(4), [80, 75, 3, 4]);
+          case BookFormat.html:
+            expect(
+              'data:image/png;base64,'.allMatches(await file.readAsString()),
+              hasLength(5),
+            );
+        }
+      }
+    }
+    await reader.setStyle(reader.publication.style.withCover(true));
+    await export(BookFormat.pdf, stages: true);
+    expect(lazy.lastSaved!.result.pages, 6);
+    await reader.setStyle(reader.publication.style.withCover(false));
+    await reader.setSupplement(true);
+    await export(BookFormat.pdf, stages: true);
+    await reader.setSupplement(false);
+    await reader.openDraft(const Manuscript(title: '手稿', text: '文字。'));
+    reader.setFormat(BookFormat.epub);
+    await export(BookFormat.pdf, all: true, stages: true);
+    await reader.setSupplement(true);
+    await export(BookFormat.pdf, stages: true);
+    await reader.select(first);
+    await export(BookFormat.pdf, stages: false);
   });
 
   test('混批 EPUB 按书判断图版能力，旧书不覆盖同名文件且不阻断下一份文字稿', () async {

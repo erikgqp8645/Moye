@@ -182,7 +182,87 @@ Future<void> chooseFormat(WidgetTester tester, BookFormat format) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> openGroup(WidgetTester tester, String name) async {
+  await tester.tap(find.byTooltip('更多操作').hitTestable());
+  await tester.pumpAndSettle();
+  await tester.ensureVisible(find.text(name));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text(name));
+  await tester.pumpAndSettle();
+}
+
+Future<void> openPageActions(WidgetTester tester) async {
+  final button = find.byTooltip('书页操作').hitTestable();
+  await tester.tap(
+    button.evaluate().isNotEmpty ? button : find.byTooltip('删页').hitTestable(),
+  );
+  await tester.pumpAndSettle();
+}
+
 void main() {
+  testWidgets('桌面更多操作按稿件分组，键盘可进二级菜单，队列隐藏时仍能输出', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 810);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.resetToExample();
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    Future<void> key(LogicalKeyboardKey value) async {
+      await tester.sendKeyEvent(value);
+      await tester.pumpAndSettle();
+    }
+
+    await activateByTab(tester, find.byIcon(Icons.more_horiz).last);
+    await tester.pumpAndSettle();
+    expect(find.byType(SubmenuButton), findsNWidgets(2));
+    expect(find.text('校勘工具'), findsNothing);
+    expect(find.text('查找与替换'), findsNothing);
+    expect(find.text('导出与打印'), findsNothing);
+    expect(find.text('用示例新建'), findsNothing);
+    await key(LogicalKeyboardKey.arrowDown);
+    await key(LogicalKeyboardKey.arrowRight);
+    expect(find.text('用示例新建'), findsOneWidget);
+    expect(find.text('编辑示例'), findsOneWidget);
+    if (Platform.isMacOS) expect(find.text('古籍 OCR…'), findsOneWidget);
+    await key(LogicalKeyboardKey.escape);
+    expect(find.text('用示例新建'), findsNothing);
+    if (find.byType(SubmenuButton).evaluate().isNotEmpty) {
+      await key(LogicalKeyboardKey.escape);
+    }
+    await openGroup(tester, '设置与帮助');
+    expect(find.text('字体及开源许可'), findsNothing);
+    await tester.tap(find.text('关于墨叶'));
+    await tester.pumpAndSettle();
+    expect(find.text('字体及开源许可'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    await openGroup(tester, '文稿管理');
+    await tester.tap(find.text('用示例新建'));
+    await settleReader(tester, reader);
+    expect(reader.queue, hasLength(1));
+    await tester.tap(find.byTooltip('收起转换队列'));
+    await settleReader(tester, reader);
+    await openGroup(tester, '导出与打印');
+    expect(find.byType(SubmenuButton).evaluate().length, lessThanOrEqualTo(6));
+    expect(find.text('生成与导出'), findsOneWidget);
+    expect(find.text('复制当前页图片'), findsNothing);
+    await tester.tapAt(const Offset(8, 8));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
   testWidgets('桌面从校改切到原叶对照，按正文页翻看并原位退出，不猜缺失书影', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(1280, 840);
@@ -228,7 +308,7 @@ void main() {
     await tester.tap(find.text('对照'));
     await settleReader(tester, reader);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-    await tester.pumpAndSettle();
+    await settleReader(tester, reader);
     expect(find.byType(BookViewport), findsOneWidget);
     expect(reader.page!.index, 1);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -321,10 +401,12 @@ void main() {
     );
     await settleReader(tester, reader);
     expect(find.textContaining('书稿未保存'), findsOneWidget);
-    await tester.tap(find.byTooltip('更多操作'));
-    await tester.pumpAndSettle();
-    expect(find.text('保存书稿…'), findsOneWidget);
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await openGroup(tester, '文稿管理');
+    expect(find.text('保存书稿…'), findsNothing);
+    expect(find.text('用示例新建'), findsNothing);
+    expect(find.text('编辑文稿'), findsOneWidget);
+    expect(find.text('保存书稿'), findsOneWidget);
+    await tester.tapAt(const Offset(8, 8));
     await tester.pumpAndSettle();
     final context = tester.element(find.byType(Workspace));
     final exit = Workspace.confirmExit(context, reader);
@@ -549,14 +631,13 @@ void main() {
       ),
     );
     await settleReader(tester, reader);
-    Future<void> menu(String item) async {
-      await tester.tap(find.byTooltip('更多操作'));
-      await tester.pumpAndSettle();
+    Future<void> menu(String group, String item) async {
+      await openGroup(tester, group);
       await tester.tap(find.text(item));
       await tester.pumpAndSettle();
     }
 
-    await menu('两种底本对勘…');
+    await menu('校勘工具', '两种底本对勘…');
     await tester.tap(find.widgetWithText(ListTile, '溪記乙本'));
     await settleReader(tester, reader);
     expect(find.textContaining('第 1 / 2 处'), findsOneWidget);
@@ -580,9 +661,101 @@ void main() {
     expect(reader.options.traditional, isFalse);
     expect(reader.queue[1].draft!.text, contains('山清'));
     expect(reader.collationNotes, contains('从乙作青'));
-    await menu('查看校记…');
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('书签与批注'));
+    await settleReader(tester, reader);
+    await tester.tap(find.text('查看校记…'));
+    await tester.pumpAndSettle();
     expect(find.textContaining('按：从乙作青'), findsOneWidget);
     expect(find.text('复制全部校记'), findsOneWidget);
+  });
+
+  testWidgets('正文菜单和版本对照复用同一处取舍与按语，真正换稿和退出仍需确认', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 820);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(const Manuscript(title: '乙本', text: '山青水遠，舟過橋。'));
+      await reader.openDraft(const Manuscript(title: '甲本', text: '山清水遠，舟初過橋。'));
+      await reader.view(BookPart.body);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await settleReader(tester, reader);
+    }
+
+    Future<void> shortcut() async {
+      await openGroup(tester, '校勘工具');
+      await tap(find.text('两种底本对勘…'));
+      expect(find.byType(Dialog), findsNothing);
+      expect(find.text('对勘进度尚未暂存'), findsNothing);
+    }
+
+    await shortcut();
+    expect(find.text('打开本地乙本…'), findsOneWidget);
+    await tap(find.text('原文'));
+    await shortcut();
+    await tap(find.widgetWithText(ListTile, '乙本'));
+    await tap(find.text('取乙'));
+    await tester.enterText(find.byType(TextFormField), '从乙作青');
+    await tap(find.byTooltip('下一处'));
+    await tap(find.byTooltip('更多操作'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('对勘进度尚未暂存'), findsNothing);
+    expect(find.byType(SubmenuButton), findsNothing);
+    await openGroup(tester, '文稿管理');
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    expect(find.text('对勘进度尚未暂存'), findsNothing);
+    expect(find.textContaining('第 2 / 2 处'), findsOneWidget);
+    await shortcut();
+    tester.view.physicalSize = const Size(390, 760);
+    await settleReader(tester, reader);
+    await openGroup(tester, '设置与帮助');
+    await tap(find.byTooltip('返回更多操作'));
+    await tap(find.byTooltip('关闭菜单'));
+    expect(find.text('对勘进度尚未暂存'), findsNothing);
+    await shortcut();
+    expect(find.textContaining('第 2 / 2 处'), findsOneWidget);
+    expect(find.text('下一待定 · 余 1 处'), findsOneWidget);
+    tester.view.physicalSize = const Size(1280, 820);
+    await settleReader(tester, reader);
+    await tap(find.byTooltip('切换文稿'));
+    await tap(find.widgetWithText(CheckedPopupMenuItem<QueueEntry>, '甲本'));
+    expect(find.text('对勘进度尚未暂存'), findsNothing);
+    await tap(find.byTooltip('切换文稿'));
+    await tap(find.widgetWithText(CheckedPopupMenuItem<QueueEntry>, '乙本'));
+    await tap(find.text('继续对勘'));
+    expect(reader.selected!.title, '甲本');
+    await tap(find.byTooltip('上一处'));
+    expect(find.text('从乙作青'), findsOneWidget);
+    await tap(find.byTooltip('更多操作'));
+    await tap(find.text('查找与替换'));
+    await tap(find.text('继续对勘'));
+    expect(find.text('查找原文'), findsNothing);
+    expect(find.text('从乙作青'), findsOneWidget);
+    await tap(find.byTooltip('退出对照'));
+    await tap(find.text('放弃'));
+    await tap(find.text('对照'));
+    await tap(find.text('版本'));
+    await tap(find.widgetWithText(ListTile, '乙本'));
+    await shortcut();
+    expect(find.text('下一待定 · 余 2 处'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
   });
 
   testWidgets('从更多操作核查当前稿、按码点补排、定位第二处并高亮', (tester) async {
@@ -606,8 +779,7 @@ void main() {
       ),
     );
     await settleReader(tester, reader);
-    await tester.tap(find.byTooltip('更多操作'));
-    await tester.pumpAndSettle();
+    await openGroup(tester, '校勘工具');
     await tester.tap(find.text('缺字与异体字清单…'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
@@ -859,8 +1031,7 @@ void main() {
       ),
     );
     await settleReader(tester, reader);
-    await tester.tap(find.byTooltip('更多操作'));
-    await tester.pumpAndSettle();
+    await openGroup(tester, '校勘工具');
     await tester.tap(find.text('缺字与异体字清单…'));
     await waitFor(() => find.textContaining('仅定位栏首').evaluate().isNotEmpty);
     await tester.pumpAndSettle();
@@ -1669,7 +1840,7 @@ void main() {
     await tap(find.text('朱点'));
     await tap(find.text('版心'));
     expect(
-      tester.getSize(find.widgetWithText(TextButton, '半边')).height,
+      tester.getSize(find.widgetWithText(OutlinedButton, '半边')).height,
       greaterThanOrEqualTo(44),
     );
     await tap(find.text('应用'));
@@ -2096,6 +2267,9 @@ void main() {
     expect(reader.part, BookPart.body);
     expect(reader.page!.index, 0);
     await tap(find.byTooltip('更多操作'));
+    expect(find.text('校勘工具'), findsNothing);
+    expect(find.text('查找与替换'), findsNothing);
+    expect(find.text('导出与打印'), findsOneWidget);
     expect(find.textContaining('复制本页'), findsNothing);
     expect(find.text('选取一栏'), findsNothing);
     await tester.tapAt(const Offset(10, 10));
@@ -2255,9 +2429,9 @@ void main() {
     }
 
     await settleReader(tester, reader);
-    expect(view().partner, isNull);
+    expect(view().partner!.page.part, BookPart.contents);
     final original = reader.page;
-    await hit(tester.getCenter(viewport));
+    await hit(position(const Offset(255, 390), left: true));
     expect(reader.page, same(original));
     expect(view().onLeft, isTrue);
     expect(view().partner!.page.part, BookPart.contents);
@@ -2318,6 +2492,7 @@ void main() {
     expect(reader.page!.index, 2);
     expect(view().partner!.page.index, 1);
     expect(view().onLeft, isTrue);
+    await openPageActions(tester);
     await tester.tap(find.text('选列删除').last);
     await tester.pumpAndSettle();
     await hit(position(view().partner!.columnBox(0).center, left: false));
@@ -2329,8 +2504,7 @@ void main() {
     expect(view().partner!.selection, same(range));
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('删除与撤销').last);
-    await tester.pumpAndSettle();
+    await openPageActions(tester);
     await tester.tap(find.text('删除本页'));
     await tester.pumpAndSettle();
     expect(find.text('删除第 3 页？'), findsOneWidget);
@@ -2383,8 +2557,7 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    await tester.tap(find.byTooltip('更多操作'));
-    await tester.pumpAndSettle();
+    await openGroup(tester, '导出与打印');
     await tap('分册与线装打印…');
     await tap('A3 → A4');
     await tap('按厚度');
@@ -2456,6 +2629,7 @@ void main() {
 
     await tester.tap(paper, buttons: 2);
     await tester.pumpAndSettle();
+    expect(find.text('复制本页排印文字'), findsOneWidget);
     await tap(find.text('保存当前页 PNG…'));
     expect(find.text('1 页 → 1 张 PNG · 1100 × 1556 像素'), findsOneWidget);
     await tester.tap(find.text('保存 PNG'));
@@ -2483,7 +2657,8 @@ void main() {
     }
     tester.view.physicalSize = const Size(320, 680);
     await tester.pumpAndSettle();
-    await tap(find.byTooltip('更多操作'));
+    await openGroup(tester, '导出与打印');
+    expect(find.textContaining('复制本页'), findsNothing);
     await tap(find.text('选页合成长图…'));
     final field = find.byType(TextFormField);
     await tester.enterText(field, '1-6');
@@ -2501,7 +2676,7 @@ void main() {
     expect(reader.format, BookFormat.html);
     expect(reader.remaining, 1);
     tester.view.physicalSize = const Size(1120, 800);
-    await tester.pumpAndSettle();
+    await settleReader(tester, reader);
     await tester.tap(find.byTooltip('放大预览'));
     await settleReader(tester, reader);
     final right = tester.getRect(paper).centerRight - const Offset(65, 0);
@@ -2811,6 +2986,7 @@ void main() {
       fonts = await BookFonts.load();
       engine = _DelayedPage(await startNativeEngine());
       reader = Reader(engine);
+      reader.setPreview(pages: PreviewPages.single);
       await reader.openFile(file.path);
       await reader.view(BookPart.body);
     });
@@ -2905,8 +3081,7 @@ void main() {
     }
 
     Future<void> menu(String label) async {
-      await tester.tap(find.byTooltip('更多操作'));
-      await tester.pumpAndSettle();
+      await openPageActions(tester);
       await tap(label);
     }
 
@@ -2921,7 +3096,7 @@ void main() {
       await tester.pumpAndSettle(const Duration(milliseconds: 400));
     }
 
-    await tap('选列删除');
+    await menu('选列删除');
     await column(0);
     await tap('上一页');
     expect(find.text('确认删除…'), findsNothing);
@@ -3096,7 +3271,7 @@ void main() {
     await tester.pumpAndSettle();
 
     view.physicalSize = const Size(768, 1024);
-    await tester.pumpAndSettle();
+    await settle();
     expect(find.byType(DocumentQueue), findsNothing);
     expect(find.byType(BookViewport), findsOneWidget);
     view.physicalSize = const Size(360, 740);
@@ -3505,6 +3680,7 @@ void main() {
     await settle();
     expect(reader.currentChapter, 1);
     expect(reader.page!.index, 1);
+    await openPageActions(tester);
     await tester.tap(find.text('选列删除'));
     await tester.pumpAndSettle();
     final page = reader.page!;
@@ -3555,13 +3731,11 @@ void main() {
     expect(reader.page!.index, 1);
     expect(reader.canUndo, isTrue);
     tester.view.physicalSize = const Size(1050, 755);
-    await tester.pumpAndSettle();
+    await settle();
     expect(reader.part, BookPart.contents);
     await tester.tap(find.text('正文'));
     await settle();
-    await tester.tap(find.text('删页'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('撤销删除'));
+    await tester.tap(find.byTooltip('撤销删除（⌘Z / Ctrl+Z）'));
     await settle();
     expect(reader.page!.sourceText, page.sourceText);
     expect(original.outputPath, isNull);
@@ -3576,7 +3750,7 @@ void main() {
     await tester.runAsync(reader.shutdown);
   });
 
-  testWidgets('导入稿展示警告，长按删栏须确认，更多菜单可以删页或撤销', (tester) async {
+  testWidgets('导入稿展示警告，长按删栏须确认，窄屏书页操作可以删页或撤销', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 844);
     addTearDown(tester.view.reset);
@@ -3658,16 +3832,14 @@ void main() {
     expect(reader.book!.warnings, warnings);
     await tester.tap(find.byType(BookViewport));
     await tester.pumpAndSettle(const Duration(milliseconds: 400));
-    await tester.tap(find.byTooltip('更多操作'));
-    await tester.pumpAndSettle();
+    await openPageActions(tester);
     expect(find.text('编辑文稿'), findsNothing);
     await tester.tap(find.text('删除本页'));
     await tester.pumpAndSettle();
     expect(find.text('删除第 1 页？'), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('更多操作'));
-    await tester.pumpAndSettle();
+    await openPageActions(tester);
     await tester.tap(find.text('撤销删除'));
     await settleReader(tester, reader);
     expect(reader.page!.sourceText, page.sourceText);

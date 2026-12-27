@@ -4,13 +4,15 @@
 
 **1.7.0（构建 22）已发布** · **[下载最新正式版](https://github.com/xulianghhu/Moye/releases/latest)** · **[《墨叶使用手册》](docs/user-guide.md)**
 
+**[1.7.1（构建 23）分主题演示](docs/user-guide.md#开发版分主题演示)** · 本地开发版，未发布。以下演示、安装和快速使用均按 1.7.0 说明。
+
 ## 工作台演示
 
 **桌面版**
 
 ![1.7.0 桌面版](docs/images/moye-mac-1.7.0.gif)
 
-**手机版**
+**手机版**（Flutter 触控测试宿主，非手机实录）
 
 <p align="center">
   <img src="docs/images/moye-mobile-1.7.0.gif" alt="1.7.0 手机版" width="350">
