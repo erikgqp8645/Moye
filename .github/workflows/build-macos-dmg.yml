@@ -1,0 +1,152 @@
+name: Build Moye macOS DMG
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-moye-macos-dmg-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-dmg:
+    name: macOS Universal DMG
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+
+      - name: Select Xcode
+        run: sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
+
+      - name: Install Rust targets
+        run: |
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: '3.50.4'
+
+      - name: Prepare fonts, licenses and locked Flutter dependencies
+        working-directory: app
+        run: |
+          dart tool/prepare.dart
+          flutter pub get --enforce-lockfile
+
+      - name: Build application and Rust bridge
+        working-directory: app
+        run: flutter build macos --release --no-pub
+
+      - name: Verify application and create DMG
+        id: package
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import importlib.util
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if sha != os.environ["SOURCE_SHA"]:
+              raise SystemExit("Checkout does not match the requested commit")
+
+          manifest = Path("app/pubspec.yaml").read_text(encoding="utf-8")
+          version = re.search(r"^version:\s+([\d.]+)\+(\d+)$", manifest, re.M)
+          if not version:
+              raise SystemExit("Expected version: x.y.z+build in app/pubspec.yaml")
+
+          root = Path("app/build/macos/Build/Products/Release/moye.app")
+          spec = importlib.util.spec_from_file_location("moye_package", ".github/scripts/package.py")
+          package = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(package)
+
+          package.verify_assets(
+              (path.as_posix() for path in root.rglob("*") if path.is_file()),
+              lambda name: Path(name).read_bytes(),
+          )
+          bridge = root / "Contents/Frameworks/libmoye_bridge.dylib"
+          package.require_file(bridge)
+          package.verify_textures(bridge.read_bytes(), bridge, 2)
+          package.require_file(root / "Contents/MacOS/moye")
+          for binary in (
+              "MacOS/moye",
+              "Frameworks/libmoye_bridge.dylib",
+              "Frameworks/App.framework/App",
+          ):
+              subprocess.run(
+                  [
+                      "xcrun",
+                      "lipo",
+                      str(root / "Contents" / binary),
+                      "-verify_arch",
+                      "arm64",
+                      "x86_64",
+                  ],
+                  check=True,
+              )
+          subprocess.run(["codesign", "--verify", "--deep", "--strict", str(root)], check=True)
+          package.verify_macos_entitlements(root)
+
+          dist = Path("dist")
+          dist.mkdir(exist_ok=True)
+          dmg = dist / f"Moye-{version[1]}-{version[2]}-macOS-universal-{sha[:8]}.dmg"
+          if dmg.exists():
+              raise SystemExit(f"Refusing to replace {dmg}")
+          staging = Path("app/build/macos/dmg-staging")
+          shutil.rmtree(staging, ignore_errors=True)
+          staging.mkdir(parents=True)
+          subprocess.run(["ditto", str(root), str(staging / "moye.app")], check=True)
+          (staging / "Applications").symlink_to("/Applications")
+          subprocess.run(
+              [
+                  "hdiutil",
+                  "create",
+                  "-volname",
+                  f"Moye {version[1]}",
+                  "-srcfolder",
+                  str(staging),
+                  "-format",
+                  "UDZO",
+                  str(dmg.resolve()),
+              ],
+              check=True,
+          )
+          subprocess.run(["hdiutil", "verify", str(dmg.resolve())], check=True)
+          package.require_file(dmg)
+          with dmg.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          line = f"{digest}  {dmg.name}"
+          dmg.with_name(dmg.name + ".sha256").write_text(line + "\n", encoding="ascii", newline="\n")
+          print(line)
+
+          if "GITHUB_STEP_SUMMARY" in os.environ:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(f"### macOS Universal DMG · SHA-256\n\n```\n{line}\n```\n")
+          if "GITHUB_OUTPUT" in os.environ:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"dmg={dmg.as_posix()}\n")
+          PY
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.package.outputs.dmg }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
