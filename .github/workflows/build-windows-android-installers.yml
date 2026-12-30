@@ -1,0 +1,208 @@
+name: Build Moye Windows and Android Installers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-moye-windows-android-installers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 Setup
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Install Rust target
+        run: |
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: '3.50.4'
+
+      - name: Prepare fonts, licenses and locked Flutter dependencies
+        working-directory: app
+        run: |
+          dart tool/prepare.dart
+          flutter pub get --enforce-lockfile
+
+      - name: Build application and Rust bridge
+        working-directory: app
+        run: flutter build windows --release --no-pub
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Create Setup executable
+        id: package
+        shell: pwsh
+        run: |
+          $manifest = Get-Content app/pubspec.yaml -Raw
+          if ($manifest -notmatch '(?m)^version:\s+([\d.]+)\+(\d+)\s*$') {
+            throw 'Expected version: x.y.z+build in app/pubspec.yaml'
+          }
+          $version = $Matches[1]
+          $build = $Matches[2]
+          $env:MOYE_VERSION = $version
+          $env:MOYE_BUILD = $build
+          $env:MOYE_ROOT = (Get-Location).Path
+
+          $program = Resolve-Path 'app/build/windows/x64/runner/Release/moye.exe'
+          if ((Get-Item $program).Length -eq 0) {
+            throw 'Empty Windows executable'
+          }
+
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler not found: $iscc"
+          }
+          & $iscc '.github/scripts/moye-installer.iss'
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Inno Setup compilation failed'
+          }
+
+          $installer = "dist/Moye-$version-$build-Windows-x64-Setup.exe"
+          if (-not (Test-Path $installer) -or (Get-Item $installer).Length -eq 0) {
+            throw "Missing or empty installer: $installer"
+          }
+          $digest = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$digest  $(Split-Path $installer -Leaf)"
+          Set-Content "$installer.sha256" $line -Encoding ascii
+          Write-Host $line
+          "installer=$installer" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "### Windows x64 Setup · SHA-256`n`n``````n$line`n```````n" |
+            Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload Setup executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.package.outputs.installer }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install native Rust targets
+        run: |
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+      - name: Prepare Android SDK and NDK for Flutter 3.50.4
+        run: |
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "ndk;28.2.13676358"
+          cargo install cargo-ndk --locked
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: '3.50.4'
+
+      - name: Prepare fonts, licenses and locked Flutter dependencies
+        working-directory: app
+        run: |
+          dart tool/prepare.dart
+          flutter pub get --enforce-lockfile
+
+      - name: Build application and Rust bridge
+        working-directory: app
+        run: flutter build apk --release --no-pub
+
+      - name: Verify APK and copy to dist
+        id: package
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import importlib.util
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          from zipfile import ZipFile
+
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if sha != os.environ["SOURCE_SHA"]:
+              raise SystemExit("Checkout does not match the requested commit")
+          manifest = Path("app/pubspec.yaml").read_text(encoding="utf-8")
+          version = re.search(r"^version:\s+([\d.]+)\+(\d+)$", manifest, re.M)
+          if not version:
+              raise SystemExit("Expected version: x.y.z+build in app/pubspec.yaml")
+
+          root = Path("app/build/app/outputs/flutter-apk/app-release.apk")
+          spec = importlib.util.spec_from_file_location("moye_package", ".github/scripts/package.py")
+          package = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(package)
+          with ZipFile(root) as apk:
+              for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
+                  for lib in ("libmoye_bridge.so", "libapp.so"):
+                      if not apk.getinfo(f"lib/{abi}/{lib}").file_size:
+                          raise SystemExit(f"Empty {abi}/{lib}")
+                  bridge = f"lib/{abi}/libmoye_bridge.so"
+                  package.verify_textures(apk.read(bridge), bridge)
+              package.verify_assets(apk.namelist(), apk.read)
+
+          dist = Path("dist")
+          dist.mkdir(exist_ok=True)
+          apk_out = dist / f"Moye-{version[1]}-{version[2]}-Android-Test.apk"
+          if apk_out.exists():
+              raise SystemExit(f"Refusing to replace {apk_out}")
+          shutil.copyfile(root, apk_out)
+          package.require_file(apk_out)
+          with apk_out.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          line = f"{digest}  {apk_out.name}"
+          apk_out.with_name(apk_out.name + ".sha256").write_text(line + "\n", encoding="ascii", newline="\n")
+          print(line)
+          if "GITHUB_STEP_SUMMARY" in os.environ:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(f"### Android APK · SHA-256\n\n```\n{line}\n```\n")
+          if "GITHUB_OUTPUT" in os.environ:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"apk={apk_out.as_posix()}\n")
+          PY
+          apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          test -x "$apksigner"
+          "$apksigner" verify --verbose "dist/Moye-"*-Android-Test.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.package.outputs.apk }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
